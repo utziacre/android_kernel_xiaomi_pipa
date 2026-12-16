@@ -4314,7 +4314,7 @@ static int ath11k_mac_op_hw_scan(struct ieee80211_hw *hw,
 		arg->dwell_time_active = req->duration;
 		arg->dwell_time_active_2g = req->duration;
 		arg->dwell_time_active_6g = req->duration;
-		arg->dwell_time_passive = req->duration;
+		arg->dwell_time_passive = max_t(u32, req->duration, 220);
 		arg->dwell_time_passive_6g = req->duration;
 		arg->burst_duration = req->duration;
 

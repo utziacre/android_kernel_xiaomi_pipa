@@ -470,8 +470,29 @@ static irqreturn_t arm_smmu_context_fault(int irq, void *dev)
 	ret = report_iommu_fault(&smmu_domain->domain, NULL, cfi.iova,
 		cfi.fsynr & ARM_SMMU_CB_FSYNR0_WNR ? IOMMU_FAULT_WRITE : IOMMU_FAULT_READ);
 
-	if (ret == -ENOSYS && __ratelimit(&rs))
-		arm_smmu_print_context_fault_info(smmu, idx, &cfi);
+	if (ret == -ENOSYS) {
+		static unsigned int cb_fault_cnt[128];
+		static unsigned long cb_fault_jiffies[128];
+
+		if (__ratelimit(&rs))
+			arm_smmu_print_context_fault_info(smmu, idx, &cfi);
+
+		if (idx >= 0 && idx < 128) {
+			if (time_after(jiffies, cb_fault_jiffies[idx] + HZ)) {
+				cb_fault_cnt[idx] = 0;
+				cb_fault_jiffies[idx] = jiffies;
+			}
+			if (++cb_fault_cnt[idx] > 16) {
+				u32 sctlr = arm_smmu_cb_read(smmu, idx, ARM_SMMU_CB_SCTLR);
+
+				dev_err_ratelimited(smmu->dev,
+					"cb=%d unhandled fault storm (SID=0x%x), muting CFIE to prevent hard lockup\n",
+					idx, cfi.cbfrsynra);
+				arm_smmu_cb_write(smmu, idx, ARM_SMMU_CB_SCTLR,
+						  sctlr & ~ARM_SMMU_SCTLR_CFIE);
+			}
+		}
+	}
 
 	arm_smmu_cb_write(smmu, idx, ARM_SMMU_CB_FSR, cfi.fsr);
 

@@ -13,6 +13,7 @@
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_uapi.h>
 #include <drm/drm_blend.h>
+#include <drm/drm_colorop.h>
 #include <drm/drm_damage_helper.h>
 #include <drm/drm_framebuffer.h>
 #include <drm/drm_gem_atomic_helper.h>
@@ -1818,6 +1819,95 @@ static const struct drm_plane_helper_funcs dpu_plane_virtual_helper_funcs = {
 };
 
 /* initialize plane */
+/*
+ * Plane color pipeline.
+ *
+ * The composer shipped with this device is a drm_hwcomposer fork which only
+ * answers getColorModes() / getHdrCapabilities() with anything useful while
+ * its color-pipeline mode is on (vendor.hwc.drm.enable_color_pipeline). In
+ * that mode DrmPlane::Init rejects every non-cursor plane that carries no
+ * "COLOR_PIPELINE" property, and the chain it validates has one fixed shape:
+ * exactly two "1D LUT" stages bracketing a single "3x4 Matrix", with the
+ * first LUT read as degamma and the second as gamma, each sized by its
+ * immutable "SIZE" property. So the plane gets precisely that chain, built
+ * from the generic DRM colorop objects.
+ *
+ * The stages are declared, not executed: nothing here reaches the display
+ * hardware, so DATA blobs committed by the composer are accepted by the DRM
+ * core and currently have no visual effect. Advertising the chain is the
+ * step that unlocks HDR + wide-gamut advertisement; mapping the stages onto
+ * DSPP IGC / PCC / GC is the follow-up (dpu_hw_dspp implements PCC only, and
+ * dpu_crtc drives it from the legacy CRTC "CTM" property).
+ */
+#define DPU_PLANE_DEGAMMA_LUT_SIZE	512
+#define DPU_PLANE_GAMMA_LUT_SIZE	1024
+
+static bool dpu_plane_color_pipeline = true;
+MODULE_PARM_DESC(dpu_plane_color_pipeline, "advertise a color pipeline on each plane (default: on)");
+module_param(dpu_plane_color_pipeline, bool, 0444);
+
+static const struct drm_colorop_funcs dpu_colorop_funcs = {
+	.destroy = drm_colorop_destroy,
+};
+
+static int dpu_plane_init_color_pipeline(struct drm_plane *plane)
+{
+	struct drm_device *dev = plane->dev;
+	struct drm_prop_enum_list pipeline = { .name = "Degamma + CTM + Gamma" };
+	struct drm_colorop *ops[3] = { };
+	int i, ret;
+
+	for (i = 0; i < ARRAY_SIZE(ops); i++) {
+		ops[i] = kzalloc_obj(*ops[i]);
+		if (!ops[i]) {
+			ret = -ENOMEM;
+			goto cleanup;
+		}
+	}
+
+	ret = drm_plane_colorop_curve_1d_lut_init(dev, ops[0], plane,
+						  &dpu_colorop_funcs,
+						  DPU_PLANE_DEGAMMA_LUT_SIZE,
+						  DRM_COLOROP_LUT1D_INTERPOLATION_LINEAR,
+						  DRM_COLOROP_FLAG_ALLOW_BYPASS);
+	if (ret)
+		goto cleanup;
+
+	ret = drm_plane_colorop_ctm_3x4_init(dev, ops[1], plane,
+					     &dpu_colorop_funcs,
+					     DRM_COLOROP_FLAG_ALLOW_BYPASS);
+	if (ret)
+		goto cleanup;
+
+	ret = drm_plane_colorop_curve_1d_lut_init(dev, ops[2], plane,
+						  &dpu_colorop_funcs,
+						  DPU_PLANE_GAMMA_LUT_SIZE,
+						  DRM_COLOROP_LUT1D_INTERPOLATION_LINEAR,
+						  DRM_COLOROP_FLAG_ALLOW_BYPASS);
+	if (ret)
+		goto cleanup;
+
+	drm_colorop_set_next_property(ops[0], ops[1]);
+	drm_colorop_set_next_property(ops[1], ops[2]);
+
+	pipeline.type = ops[0]->base.id;
+	ret = drm_plane_create_color_pipeline_property(plane, &pipeline, 1);
+	if (ret)
+		goto cleanup;
+
+	return 0;
+
+cleanup:
+	for (i = 0; i < ARRAY_SIZE(ops); i++) {
+		if (!ops[i])
+			continue;
+		if (ops[i]->dev)
+			drm_colorop_cleanup(ops[i]);
+		kfree(ops[i]);
+	}
+	return ret;
+}
+
 static struct drm_plane *dpu_plane_init_common(struct drm_device *dev,
 					       enum drm_plane_type type,
 					       unsigned long possible_crtcs,
@@ -1865,6 +1955,13 @@ static struct drm_plane *dpu_plane_init_common(struct drm_device *dev,
 		    DRM_MODE_ROTATE_0, supported_rotations);
 
 	drm_plane_enable_fb_damage_clips(plane);
+
+	if (dpu_plane_color_pipeline && type != DRM_PLANE_TYPE_CURSOR) {
+		ret = dpu_plane_init_color_pipeline(plane);
+		if (ret)
+			DPU_ERROR("%s: failed to install color pipeline, rc = %d\n",
+				  plane->name, ret);
+	}
 
 	DPU_DEBUG("%s created for pipe:%u id:%u\n", plane->name,
 					pipe, plane->base.id);

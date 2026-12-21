@@ -59,6 +59,198 @@ struct pipa_ext_hdr_properties {
 	u32 hdr_plus_supported;
 };
 
+/*
+ * Synthesized CTA-861 EDID for the DSI connector.
+ *
+ * The live composer on this build is a vendor fork of AOSP drm_hwcomposer
+ * (DHC), not the Qualcomm SDM composer: it maps only libdrm.so and links
+ * libdisplay-info statically. Reverse-engineered from the shipped
+ * composer-service binary, HwcDisplay::GetHdrCapabilities() and
+ * ::GetColorModes() read the panel's colour capabilities out of the connector
+ * "EDID" blob, parsed through LibdisplayEdidWrapper. Concretely:
+ *   HDR10  <- cta colorimetry (bt2020_*) AND hdr_static eotf.pq
+ *   HLG    <- cta colorimetry (bt2020_*) AND hdr_static eotf.hlg
+ *   P3/BT2020 color modes <- cta colorimetry st2113_rgb / bt2020_rgb / ictcp
+ * With no EDID the wrapper stays empty, so SF sees supportedHdrTypes=[] and
+ * supportedColorModes=[NATIVE] no matter what the SDE blobs say. (The
+ * hdr_properties/ext_hdr_properties blobs above are still consumed - by the
+ * separate display-color HAL, which is what flips "wide color" - so both are
+ * kept: blobs for the color HAL, EDID for the composer.)
+ *
+ * Note the EDID is necessary but not sufficient: the fork also gates both
+ * queries behind its colour-pipeline mode (vendor.hwc.drm.enable_color_pipeline,
+ * which needs a per-plane "COLOR_PIPELINE" enum, i.e. drm_colorop objects the
+ * mainline DPU driver does not create yet) and, for HDR, behind a non-empty
+ * connector "HDR_OUTPUT_METADATA" property.
+ *
+ * The blob below is a 2-block EDID (base + one CTA-861 extension) carrying
+ * just the Colorimetry and HDR Static Metadata data blocks. It is written
+ * straight onto the pre-existing edid_property (no drm_add_edid_modes(), so
+ * the panel mode list is untouched) using values sourced from the same panel
+ * DT node as the SDE blobs. libdisplay-info hard-rejects a bad magic,
+ * version != 1, an invalid base checksum, or an EDID extension count that
+ * disagrees with the blob size, so those are all filled exactly; checksums are
+ * computed at runtime.
+ */
+struct pipa_hdr_edid {
+	u8 base[128];
+	u8 cta[128];
+};
+
+/*
+ * EDID max-luminance byte encoding (CTA-861 / libdisplay-info):
+ *   lum(byte i) = 50 * 2^(i/32)  cd/m^2, i in 0..255.
+ * k_pow2_32[j] = round(2^(j/32) * 1000) for the fractional part.
+ */
+static const u32 k_pow2_32[32] = {
+	1000, 1022, 1044, 1067, 1091, 1115, 1140, 1165,
+	1191, 1217, 1244, 1272, 1300, 1329, 1359, 1390,
+	1422, 1454, 1487, 1521, 1556, 1592, 1629, 1666,
+	1705, 1745, 1786, 1828, 1871, 1915, 1960, 2006,
+};
+
+static u8 dsi_edid_encode_max_lum(u32 nits)
+{
+	u64 target = (u64)nits * 1000;	/* lum*1000 scale */
+	int i;
+
+	if (!nits)
+		return 0;
+
+	/* largest i with 50 * 2^(i/32) <= nits (0 below the 50-nit floor) */
+	for (i = 1; i <= 255; i++) {
+		u64 lum = 50ULL * (1u << (i >> 5)) * k_pow2_32[i & 31];
+
+		if (lum > target)
+			break;
+	}
+
+	return i - 1;
+}
+
+static u8 dsi_edid_block_checksum(const u8 *b)
+{
+	u8 sum = 0;
+	int i;
+
+	for (i = 0; i < 127; i++)
+		sum += b[i];
+
+	return (u8)(0u - sum);
+}
+
+static void dsi_edid_build(struct pipa_hdr_edid *e, u32 peak_nits, u32 avg_nits)
+{
+	static const u8 magic[8] = { 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00 };
+	u8 *c = e->cta;
+	int i;
+
+	memset(e, 0, sizeof(*e));
+
+	/* --- base block --- */
+	memcpy(e->base, magic, sizeof(magic));
+	e->base[18] = 1;	/* EDID version */
+	e->base[19] = 4;	/* EDID revision */
+	e->base[20] = 0x80;	/* digital input */
+	for (i = 0x26; i <= 0x35; i++)
+		e->base[i] = 0x01;	/* 0x0101 = "unused" standard timings */
+	e->base[0x7E] = 1;	/* extension block count (read by parse_ext_count) */
+	e->base[127] = dsi_edid_block_checksum(e->base);
+
+	/* --- CTA-861 extension block --- */
+	c[0] = 0x02;		/* CTA data block tag */
+	c[1] = 0x03;		/* revision 3 */
+	c[2] = 15;		/* DTD start offset (right after our data blocks) */
+	c[3] = 0x00;		/* flags: no native DTDs, no basic audio */
+
+	/* Colorimetry Data Block: tag 7 (extended), extended tag 5, length 3 */
+	c[4] = (7u << 5) | 3u;	/* 0xE3 */
+	c[5] = 0x05;		/* extended tag: Colorimetry */
+	c[6] = 0xC0;		/* bit7 BT2020 RGB, bit6 BT2020 Y'cCbCr */
+	c[7] = 0xC0;		/* bit7 ST2113 (DCI-P3), bit6 ICtCp */
+
+	/* HDR Static Metadata Data Block: tag 7, extended tag 6, length 6 */
+	c[8] = (7u << 5) | 6u;	/* 0xE6 */
+	c[9] = 0x06;		/* extended tag: HDR Static Metadata */
+	c[10] = 0x0C;		/* EOTFs: bit2 PQ (HDR10), bit3 HLG */
+	c[11] = 0x01;		/* descriptors: bit0 Static Metadata Type 1 */
+	c[12] = dsi_edid_encode_max_lum(peak_nits);
+	c[13] = dsi_edid_encode_max_lum(avg_nits);
+	c[14] = 0x00;		/* desired content min luminance: unset */
+
+	c[127] = dsi_edid_block_checksum(c);
+}
+
+static int dsi_mgr_attach_edid_blob(struct drm_device *dev,
+				    struct drm_connector *connector,
+				    const void *data, size_t len)
+{
+	/*
+	 * The connector's standard "EDID" property is already attached by
+	 * drm_connector_init(). drm_object_attach_property() only ever appends
+	 * (a duplicate that userspace's first-name-match lookup skips), so the
+	 * value must be set in place. This core helper creates the blob,
+	 * repoints connector->edid_blob_ptr (which also backs the sysfs 'edid'
+	 * file) and updates the existing edid_property value via
+	 * drm_object_property_set_value(). This is what the composer's
+	 * DrmConnector::GetEdidBlob() reads by name.
+	 */
+	return drm_property_replace_global_blob(dev, &connector->edid_blob_ptr,
+						len, data, &connector->base,
+						dev->mode_config.edid_property);
+}
+
+/*
+ * Colorspace enum values in the order the colorimetry extension defines
+ * them (DRM_MODE_COLORIMETRY_* == index). This mirrors the private
+ * colorspace_names[] table in drm_connector.c; the hdmi/dp helpers that use
+ * it are not exported and filter out exactly the entries a DSI panel needs.
+ */
+static const struct drm_prop_enum_list dsi_colorspace_names[] = {
+	{ DRM_MODE_COLORIMETRY_DEFAULT,		"Default" },
+	{ DRM_MODE_COLORIMETRY_SMPTE_170M_YCC,	"SMPTE_170M_YCC" },
+	{ DRM_MODE_COLORIMETRY_BT709_YCC,	"BT709_YCC" },
+	{ DRM_MODE_COLORIMETRY_XVYCC_601,	"XVYCC_601" },
+	{ DRM_MODE_COLORIMETRY_XVYCC_709,	"XVYCC_709" },
+	{ DRM_MODE_COLORIMETRY_SYCC_601,	"SYCC_601" },
+	{ DRM_MODE_COLORIMETRY_OPYCC_601,	"opYCC_601" },
+	{ DRM_MODE_COLORIMETRY_OPRGB,		"opRGB" },
+	{ DRM_MODE_COLORIMETRY_BT2020_CYCC,	"BT2020_CYCC" },
+	{ DRM_MODE_COLORIMETRY_BT2020_RGB,	"BT2020_RGB" },
+	{ DRM_MODE_COLORIMETRY_BT2020_YCC,	"BT2020_YCC" },
+	{ DRM_MODE_COLORIMETRY_DCI_P3_RGB_D65,	"DCI-P3_RGB_D65" },
+	{ DRM_MODE_COLORIMETRY_DCI_P3_RGB_THEATER, "DCI-P3_RGB_Theater" },
+	{ DRM_MODE_COLORIMETRY_RGB_WIDE_FIXED,	"RGB_WIDE_FIXED" },
+	{ DRM_MODE_COLORIMETRY_RGB_WIDE_FLOAT,	"RGB_WIDE_FLOAT" },
+	{ DRM_MODE_COLORIMETRY_BT601_YCC,	"BT601_YCC" },
+};
+
+static int dsi_mgr_install_colorspace(struct drm_device *dev,
+				      struct drm_connector *connector)
+{
+	struct drm_property *prop;
+
+	if (connector->colorspace_property)
+		return 0;
+
+	prop = drm_property_create_enum(dev, 0, "Colorspace",
+					dsi_colorspace_names,
+					ARRAY_SIZE(dsi_colorspace_names));
+	if (!prop)
+		return -ENOMEM;
+
+	/*
+	 * Deliberately not going through drm_connector_attach_colorspace_property():
+	 * that variant also forces the value to DRM_MODE_COLORIMETRY_NO_DATA,
+	 * which some userspace treats as "unset". Default enum value 0 is
+	 * "Default", the value SF expects before it picks a mode.
+	 */
+	drm_object_attach_property(&connector->base, prop, 0);
+	connector->colorspace_property = prop;
+
+	return 0;
+}
+
 static int dsi_mgr_attach_hdr_blob(struct drm_device *dev,
 				   struct drm_connector *connector,
 				   const char *name, const void *data,

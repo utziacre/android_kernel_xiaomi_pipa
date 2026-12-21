@@ -8,6 +8,144 @@
 #include "msm_kms.h"
 #include "dsi.h"
 #include <video/mipi_display.h>
+#include <drm/drm_connector.h>
+#include <drm/drm_property.h>
+
+/*
+ * Vendor SDE HDR capability blobs.
+ *
+ * The stock hardware/qcom display HAL (libsdedrm.so) populates
+ * HWCDisplay::getHdrCapabilities() by reading two immutable blob properties
+ * off the DSI connector: "hdr_properties" (drm_panel_hdr_properties, the
+ * panel's HDR primaries + luminance headroom) and "ext_hdr_properties"
+ * (drm_msm_ext_hdr_properties, the supported HDR types + nits). The mainline
+ * DPU1 driver registers neither, so the HAL parses zero HDR capabilities and
+ * SurfaceFlinger tears down the entire HDR + wide-gamut pipeline
+ * (supportedHdrTypes=[], only NATIVE colour mode) even though every
+ * framework/vendor property (ro.surface_flinger.has_HDR_display,
+ * enable_hdr10_gpu_target, adaptive_hdr_supported) is set.
+ *
+ * These structures are copied verbatim from the vendor sde_drm uapi so the
+ * binary layout the HAL reads matches field-for-field (note the __u8 followed
+ * by __u32 in ext_hdr_properties: implicit padding is required to keep
+ * hdr_supported at offset 4). Values are sourced from the panel DT node,
+ * mirroring how the vendor dsi driver fills panel->hdr_props from
+ * qcom,mdss-dsi-panel-hdr-*. Re-enables HDR capability reporting without
+ * touching the atomic compose path; a panel node without
+ * qcom,mdss-dsi-panel-hdr-enabled keeps the plain SDR behaviour.
+ */
+#define PIPA_DISPLAY_PRIMARIES_MAX	8
+
+/* HDR EOTF, per vendor sde_drm uapi */
+#define PIPA_HDR_EOTF_SMTPE_ST2084	0x2
+#define PIPA_HDR_EOTF_HLG		0x3
+
+struct pipa_panel_hdr_properties {
+	u32 hdr_enabled;
+	/* [WX, WY, RX, RY, GX, GY, BX, BY] */
+	u32 display_primaries[PIPA_DISPLAY_PRIMARIES_MAX];
+	u32 peak_brightness;
+	u32 blackness_level;
+};
+
+struct pipa_ext_hdr_properties {
+	u8 hdr_metadata_type_one;
+	/* implicit 3-byte padding keeps hdr_supported at offset 4 */
+	u32 hdr_supported;
+	u32 hdr_eotf;
+	u32 hdr_max_luminance;
+	u32 hdr_avg_luminance;
+	u32 hdr_min_luminance;
+	u32 hdr_plus_supported;
+};
+
+static int dsi_mgr_attach_hdr_blob(struct drm_device *dev,
+				   struct drm_connector *connector,
+				   const char *name, const void *data,
+				   size_t len)
+{
+	struct drm_property_blob *blob;
+	struct drm_property *prop;
+
+	blob = drm_property_create_blob(dev, len, data);
+	if (IS_ERR(blob))
+		return PTR_ERR(blob);
+
+	prop = drm_property_create(dev, DRM_MODE_PROP_BLOB | DRM_MODE_PROP_IMMUTABLE,
+				   name, 0);
+	if (!prop) {
+		/* blob is released at drm_mode_config_cleanup() via blob_list */
+		return -ENOMEM;
+	}
+
+	drm_object_attach_property(&connector->base, prop, blob->base.id);
+	return 0;
+}
+
+static void dsi_mgr_install_hdr_caps(struct msm_dsi *msm_dsi,
+				     struct drm_connector *connector)
+{
+	struct drm_device *dev = msm_dsi->dev;
+	struct device_node *dsi_of = msm_dsi->pdev->dev.of_node;
+	struct device_node *of;
+	struct pipa_panel_hdr_properties panel_hdr = { };
+	struct pipa_ext_hdr_properties ext = { };
+	u32 eotf = PIPA_HDR_EOTF_SMTPE_ST2084;
+	int ret;
+
+	if (!connector || !dsi_of)
+		return;
+
+	/* HDR metadata lives on the panel child node, fall back to host */
+	of = of_get_child_by_name(dsi_of, "panel");
+	if (!of)
+		of = dsi_of;
+
+	if (!of_property_read_bool(of, "qcom,mdss-dsi-panel-hdr-enabled"))
+		goto out;
+
+	ret = of_property_read_u32_array(of, "qcom,mdss-dsi-panel-hdr-color-primaries",
+					 panel_hdr.display_primaries,
+					 PIPA_DISPLAY_PRIMARIES_MAX);
+	if (ret)
+		drm_dbg_kms(dev, "dsi-hdr: no/short hdr-color-primaries (%d)\n", ret);
+
+	of_property_read_u32(of, "qcom,mdss-dsi-panel-peak-brightness",
+			     &panel_hdr.peak_brightness);
+	of_property_read_u32(of, "qcom,mdss-dsi-panel-blackness-level",
+			     &panel_hdr.blackness_level);
+	of_property_read_u32(of, "qcom,mdss-dsi-panel-hdr-eotf", &eotf);
+	panel_hdr.hdr_enabled = 1;
+
+	ext.hdr_metadata_type_one = 1;
+	ext.hdr_supported = 1;
+	ext.hdr_eotf = eotf;
+	ext.hdr_max_luminance = panel_hdr.peak_brightness;
+	ext.hdr_avg_luminance = panel_hdr.peak_brightness;
+	of_property_read_u32(of, "qcom,mdss-dsi-panel-hdr-avg-luminance",
+			     &ext.hdr_avg_luminance);
+	ext.hdr_min_luminance = panel_hdr.blackness_level;
+	ext.hdr_plus_supported =
+		of_property_read_bool(of, "qcom,mdss-dsi-panel-hdr10plus-enabled");
+
+	ret = dsi_mgr_attach_hdr_blob(dev, connector, "hdr_properties",
+				      &panel_hdr, sizeof(panel_hdr));
+	if (ret)
+		goto out;
+
+	ret = dsi_mgr_attach_hdr_blob(dev, connector, "ext_hdr_properties",
+				      &ext, sizeof(ext));
+	if (ret)
+		goto out;
+
+	drm_info(dev, "dsi-hdr: advertising HDR (eotf=%u max=%u avg=%u min=%u plus=%u)\n",
+		 ext.hdr_eotf, ext.hdr_max_luminance, ext.hdr_avg_luminance,
+		 ext.hdr_min_luminance, ext.hdr_plus_supported);
+
+out:
+	if (of != dsi_of)
+		of_node_put(of);
+}
 
 #define DSI_CLOCK_MASTER	DSI_0
 #define DSI_CLOCK_SLAVE		DSI_1
@@ -580,6 +718,8 @@ int msm_dsi_manager_connector_init(struct msm_dsi *msm_dsi,
 		DRM_ERROR("Unable to create bridge connector\n");
 		return PTR_ERR(connector);
 	}
+
+	dsi_mgr_install_hdr_caps(msm_dsi, connector);
 
 	return 0;
 }

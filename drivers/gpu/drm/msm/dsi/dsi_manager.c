@@ -330,6 +330,51 @@ static void dsi_mgr_install_hdr_caps(struct msm_dsi *msm_dsi,
 	if (ret)
 		goto out;
 
+	/*
+	 * The composer (drm_hwcomposer) derives HDR10/HLG + wide-gamut colour
+	 * modes purely from a CTA-861 EDID on the connector, so also publish a
+	 * synthesized 2-block EDID on the core "EDID" property. Values are the
+	 * same DT source, converted from the vendor 0.0001-nit units to cd/m2.
+	 */
+	{
+		struct pipa_hdr_edid edid;
+		u32 peak_nits = panel_hdr.peak_brightness / 10000;
+		u32 avg_nits = ext.hdr_avg_luminance / 10000;
+
+		dsi_edid_build(&edid, peak_nits, avg_nits);
+		ret = dsi_mgr_attach_edid_blob(dev, connector, &edid,
+					       sizeof(edid));
+		if (ret)
+			goto out;
+	}
+
+	/*
+	 * The vendor composer fork additionally builds its colour-mode and
+	 * HDR-support tables by name-probing the standard "Colorspace" enum
+	 * connector property (Default / BT2020_* / DCI-P3_RGB_D65 /
+	 * RGB_WIDE_FIXED / ...). No DSI connector gets that property in
+	 * mainline, so the fork's colour pipeline stays disabled no matter
+	 * what the EDID says - it never reaches its libdisplay-info wrapper.
+	 * Synthesize the full colorimetry enum list here; atomic writes to it
+	 * are already handled generically by the core
+	 * (drm_atomic_connector_set_property -> state->colorspace).
+	 */
+	ret = dsi_mgr_install_colorspace(dev, connector);
+	if (ret)
+		goto out;
+
+	/*
+	 * Same fork also refuses to report any HDR type unless the connector
+	 * carries the standard "HDR_OUTPUT_METADATA" blob property - that is
+	 * how userspace pushes CTA-861 HDR static metadata down to the
+	 * display. The property itself is created unconditionally with the
+	 * mode config; nothing attaches it for a DSI connector in mainline.
+	 * Core handles the atomic set (drm_atomic_connector_set_property
+	 * matches on config->hdr_output_metadata_property), so the value just
+	 * rides along in the connector state.
+	 */
+	drm_connector_attach_hdr_output_metadata_property(connector);
+
 	drm_info(dev, "dsi-hdr: advertising HDR (eotf=%u max=%u avg=%u min=%u plus=%u)\n",
 		 ext.hdr_eotf, ext.hdr_max_luminance, ext.hdr_avg_luminance,
 		 ext.hdr_min_luminance, ext.hdr_plus_supported);

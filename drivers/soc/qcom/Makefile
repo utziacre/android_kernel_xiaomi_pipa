@@ -43,4 +43,5 @@ obj-$(CONFIG_QTEE_SHM_BRIDGE)		+= qtee_shmbridge.o
 obj-$(CONFIG_QCOM_SMCINVOKE)		+= smcinvoke.o
 obj-$(CONFIG_QCOM_PBS) +=	qcom-pbs.o
 obj-$(CONFIG_QCOM_PIPA_SSR_COMPAT) += pipa-ssr-compat.o
+obj-$(CONFIG_PIPA_PCIE_DRV)	+= pipa-pcie.o
 obj-$(CONFIG_QCOM_UBWC_CONFIG) += ubwc_config.o

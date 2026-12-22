@@ -1197,6 +1197,14 @@ static int ath11k_core_suspend_wow(struct ath11k_base *ab)
 	ret = ath11k_hif_suspend(ab);
 	if (ret) {
 		ath11k_warn(ab, "failed to suspend hif: %d\n", ret);
+		if (ab->pipa_pm && ret == -EBUSY) {
+			ath11k_hif_ce_irq_enable(ab);
+			ath11k_hif_irq_enable(ab);
+			ath11k_dp_rx_pktlog_start(ab);
+			ath11k_wow_wakeup(ab);
+		} else if (ab->pipa_pm) {
+			ath11k_pipa_queue_reset(ab);
+		}
 		return ret;
 	}
 
@@ -2513,22 +2521,107 @@ static void ath11k_core_post_reconfigure_recovery(struct ath11k_base *ab)
 	complete(&ab->driver_recovery);
 }
 
+/* The PM callbacks can race both the RDDM worker and asynchronous
+ * QMI firmware restart. Fail suspend before touching the monitor rings.
+ * Recovery waits for any in-flight PM callback, never the reverse.
+ */
+bool ath11k_pipa_pm_enter(struct ath11k_base *ab)
+{
+	if (!ab->pipa_pm)
+		return true;
+	if (!mutex_trylock(&ab->pipa_pm_lock))
+		return false;
+
+	if (test_bit(ATH11K_FLAG_PIPA_RESET_PENDING, &ab->dev_flags) ||
+	    test_bit(ATH11K_FLAG_CRASH_FLUSH, &ab->dev_flags) ||
+	    test_bit(ATH11K_FLAG_RECOVERY, &ab->dev_flags) ||
+	    atomic_read(&ab->reset_count) || work_busy(&ab->reset_work) ||
+	    work_busy(&ab->restart_work)) {
+		mutex_unlock(&ab->pipa_pm_lock);
+		return false;
+	}
+	return true;
+}
+EXPORT_SYMBOL(ath11k_pipa_pm_enter);
+
+void ath11k_pipa_pm_leave(struct ath11k_base *ab)
+{
+	if (ab->pipa_pm)
+		mutex_unlock(&ab->pipa_pm_lock);
+}
+EXPORT_SYMBOL(ath11k_pipa_pm_leave);
+
+void ath11k_pipa_queue_reset(struct ath11k_base *ab)
+{
+	spin_lock_bh(&ab->base_lock);
+	if (!READ_ONCE(ab->pipa_offline) &&
+	    !test_bit(ATH11K_FLAG_UNREGISTERING, &ab->dev_flags) &&
+	    !atomic_read(&ab->reset_count) &&
+	    !test_and_set_bit(ATH11K_FLAG_PIPA_RESET_PENDING, &ab->dev_flags))
+		queue_work(ab->workqueue_aux, &ab->reset_work);
+	spin_unlock_bh(&ab->base_lock);
+}
+EXPORT_SYMBOL(ath11k_pipa_queue_reset);
+
+/* No usable rings remain after a failed rebuild. Keep data paths
+ * blocked, but let system PM skip the powered-down radio.
+ */
+static void ath11k_pipa_recovery_failed(struct ath11k_base *ab, bool powered)
+{
+	set_bit(ATH11K_FLAG_CRASH_FLUSH, &ab->dev_flags);
+	if (powered) {
+		if (test_bit(ATH11K_FLAG_EXT_IRQ_ENABLED, &ab->dev_flags))
+			ath11k_hif_irq_disable(ab);
+		if (test_bit(ATH11K_FLAG_CE_IRQ_ENABLED, &ab->dev_flags))
+			ath11k_hif_ce_irq_disable(ab);
+		ath11k_hif_power_down(ab, false);
+	}
+	smp_store_release(&ab->pipa_offline, true);
+	ab->is_reset = false;
+	atomic_set(&ab->reset_count, 0);
+	clear_bit(ATH11K_FLAG_RECOVERY, &ab->dev_flags);
+	clear_bit(ATH11K_FLAG_PIPA_RESET_PENDING, &ab->dev_flags);
+	complete_all(&ab->reconfigure_complete);
+	complete_all(&ab->reset_complete);
+	ath11k_err(ab, "pipa: recovery failed, radio offline until reboot\n");
+}
+
 static void ath11k_core_restart(struct work_struct *work)
 {
 	struct ath11k_base *ab = container_of(work, struct ath11k_base, restart_work);
 	int ret;
 
+	if (ab->pipa_pm) {
+		if (smp_load_acquire(&ab->pipa_offline))
+			return;
+		mutex_lock(&ab->pipa_pm_lock);
+		set_bit(ATH11K_FLAG_RECOVERY, &ab->dev_flags);
+		ab->pipa_m3 = false;
+		mutex_unlock(&ab->pipa_pm_lock);
+	}
 	ret = ath11k_core_reconfigure_on_crash(ab);
 	if (ret) {
 		ath11k_err(ab, "failed to reconfigure driver on crash recovery\n");
+		if (ab->pipa_pm && ab->is_reset)
+			ath11k_pipa_recovery_failed(ab, true);
 		return;
 	}
 
-	if (ab->is_reset)
+	if (ab->is_reset) {
 		complete_all(&ab->reconfigure_complete);
-
-	if (!ab->is_reset)
+		/* An OFF radio gets no mac80211 reconfig_complete callback. */
+		if (ab->pipa_pm && ab->pdevs[0].ar &&
+		    READ_ONCE(ab->pdevs[0].ar->state) == ATH11K_STATE_OFF) {
+			ab->is_reset = false;
+			atomic_set(&ab->reset_count, 0);
+			atomic_set(&ab->fail_cont_count, 0);
+			complete(&ab->reset_complete);
+		}
+	} else {
 		ath11k_core_post_reconfigure_recovery(ab);
+	}
+	if (ab->pipa_pm)
+		clear_bit(ATH11K_FLAG_PIPA_RESET_PENDING, &ab->dev_flags);
 
 	complete(&ab->restart_completed);
 }
@@ -2582,6 +2675,12 @@ static void ath11k_core_reset(struct work_struct *work)
 
 	ath11k_dbg(ab, ATH11K_DBG_BOOT, "reset starting\n");
 
+	if (ab->pipa_pm) {
+		/* reset_count now prevents new PM entries. */
+		mutex_lock(&ab->pipa_pm_lock);
+		ab->pipa_m3 = false;
+		mutex_unlock(&ab->pipa_pm_lock);
+	}
 	ab->is_reset = true;
 	atomic_set(&ab->recovery_count, 0);
 	reinit_completion(&ab->recovery_start);
@@ -2595,11 +2694,38 @@ static void ath11k_core_reset(struct work_struct *work)
 
 	ath11k_dbg(ab, ATH11K_DBG_BOOT, "waiting recovery start...\n");
 
-	time_left = wait_for_completion_timeout(&ab->recovery_start,
-						ATH11K_RECOVER_START_TIMEOUT_HZ);
+	if (!ab->pipa_pm || !ab->pdevs[0].ar ||
+	    READ_ONCE(ab->pdevs[0].ar->state) != ATH11K_STATE_OFF)
+		wait_for_completion_timeout(&ab->recovery_start,
+					    ATH11K_RECOVER_START_TIMEOUT_HZ);
 
+	/* WoW disables both before MHI suspend. If resume failed before
+	 * re-enabling them, a second disable masks the new FW's HTT reply.
+	 */
+	if (!ab->pipa_pm || test_bit(ATH11K_FLAG_EXT_IRQ_ENABLED, &ab->dev_flags))
+		ath11k_hif_irq_disable(ab);
+	if (!ab->pipa_pm || test_bit(ATH11K_FLAG_CE_IRQ_ENABLED, &ab->dev_flags))
+		ath11k_hif_ce_irq_disable(ab);
 	ath11k_hif_power_down(ab, false);
-	ath11k_hif_power_up(ab);
+	if (ath11k_hif_power_up(ab) && ab->pipa_pm) {
+		ath11k_pipa_recovery_failed(ab, false);
+		return;
+	}
+
+	/* The QMI event and restart run on separate queues. Serialize a
+	 * missing FW_INIT_DONE timeout with a possibly late restart.
+	 */
+	if (ab->pipa_pm &&
+	    !wait_for_completion_timeout(&ab->reconfigure_complete,
+					 ATH11K_RESET_TIMEOUT_HZ)) {
+		disable_work_sync(&ab->restart_work);
+		if (!completion_done(&ab->reconfigure_complete)) {
+			ath11k_err(ab, "pipa: firmware restart timed out\n");
+			ath11k_pipa_recovery_failed(ab, true);
+			return;
+		}
+		enable_work(&ab->restart_work);
+	}
 
 	ath11k_dbg(ab, ATH11K_DBG_BOOT, "reset started\n");
 }
@@ -2764,6 +2890,7 @@ struct ath11k_base *ath11k_core_alloc(struct device *dev, size_t priv_size,
 		goto err_free_wq;
 
 	mutex_init(&ab->core_lock);
+	mutex_init(&ab->pipa_pm_lock);
 	mutex_init(&ab->tbl_mtx_lock);
 	spin_lock_init(&ab->base_lock);
 	mutex_init(&ab->vdev_id_11d_lock);

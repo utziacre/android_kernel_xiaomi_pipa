@@ -5,6 +5,11 @@
  */
 
 #include <linux/delay.h>
+#include <linux/kernel_stat.h>
+#include <linux/suspend.h>
+#include <soc/qcom/pipa-pcie.h>
+#include <soc/qcom/pipa-sleep.h>
+#include "pcic.h"
 
 #include "mac.h"
 
@@ -26,17 +31,57 @@ static const struct wiphy_wowlan_support ath11k_wowlan_support = {
 	.max_pkt_offset = WOW_MAX_PKT_OFFSET,
 };
 
+/* Select the DRV contract once, before the firmware sees WOW_ENABLE. */
+static u32 ath11k_pipa_wow_flags(struct ath11k_base *ab)
+{
+	u32 flags = 0;
+
+	if (!ab->pipa_pm)
+		return 0;
+
+	ab->pipa_drv_wow = pipa_pcie_drv_ready();
+	if (pm_suspend_target_state == PM_SUSPEND_TO_IDLE)
+		flags |= WMI_WOW_FLAG_SYSTEM_SUSPEND_WOW;
+	if (ab->pipa_drv_wow)
+		flags |= WMI_WOW_FLAG_ENABLE_DRV_PCIE_L1SS_SLEEP;
+	return flags;
+}
+
+/* QCA6390 WMI control uses CE2 for RX and CE3 for TX. Sample the
+ * existing IRQ counters only at PM boundaries, never on the packet path.
+ */
+static u32 ath11k_pipa_ce_irqs(struct ath11k_base *ab, int ce)
+{
+	return kstat_irqs_usr(ab->irq_num[ATH11K_PCI_IRQ_CE0_OFFSET + ce]);
+}
+
 int ath11k_wow_enable(struct ath11k_base *ab)
 {
 	struct ath11k *ar = ath11k_ab_to_ar(ab, 0);
+	u32 flags = ath11k_pipa_wow_flags(ab);
 	int i, ret;
+
+	if (ab->pipa_pm) {
+		pipa_sleep_note(PIPA_WOW_FLAGS, flags);
+		pipa_sleep_note(PIPA_RDDM_COUNT, atomic_read(&ab->pipa_rddm_count));
+		if (ab->pipa_drv_wow)
+			dev_info_once(ab->dev, "pipa: DRV WoW flags=%#x\n", flags);
+	}
 
 	clear_bit(ATH11K_FLAG_HTC_SUSPEND_COMPLETE, &ab->dev_flags);
 
 	for (i = 0; i < ATH11K_WOW_RETRY_NUM; i++) {
 		reinit_completion(&ab->htc_suspend);
 
-		ret = ath11k_wmi_wow_enable(ar);
+		/* Arm before CE interrupts can deliver a wake for this cycle. */
+		if (ab->pipa_pm) {
+			WRITE_ONCE(ab->pipa_wake_sent, false);
+			WRITE_ONCE(ab->pipa_early_wake, false);
+			WRITE_ONCE(ab->pipa_initial_wake, false);
+			WRITE_ONCE(ab->pipa_wake_reason, INT_MIN);
+			reinit_completion(&ab->wow.wakeup_completed);
+		}
+		ret = ath11k_wmi_wow_enable(ar, flags);
 		if (ret) {
 			ath11k_warn(ab, "failed to issue wow enable: %d\n", ret);
 			return ret;
@@ -49,9 +94,13 @@ int ath11k_wow_enable(struct ath11k_base *ab)
 			return -ETIMEDOUT;
 		}
 
-		if (test_bit(ATH11K_FLAG_HTC_SUSPEND_COMPLETE, &ab->dev_flags))
-			/* success, suspend complete received */
+		if (test_bit(ATH11K_FLAG_HTC_SUSPEND_COMPLETE, &ab->dev_flags)) {
+			if (ab->pipa_pm) {
+				ab->pipa_ce2 = ath11k_pipa_ce_irqs(ab, 2);
+				ab->pipa_ce3 = ath11k_pipa_ce_irqs(ab, 3);
+			}
 			return 0;
+		}
 
 		ath11k_warn(ab, "htc suspend not complete, retrying (try %d)\n",
 			    i);
@@ -63,7 +112,7 @@ int ath11k_wow_enable(struct ath11k_base *ab)
 	return -ETIMEDOUT;
 }
 
-int ath11k_wow_wakeup(struct ath11k_base *ab)
+static int ath11k_wow_send_wakeup(struct ath11k_base *ab)
 {
 	struct ath11k *ar = ath11k_ab_to_ar(ab, 0);
 	int ret;
@@ -75,7 +124,10 @@ int ath11k_wow_wakeup(struct ath11k_base *ab)
 	if (ab->hw_params.smp2p_wow_exit)
 		return 0;
 
-	reinit_completion(&ab->wow.wakeup_completed);
+	if (ab->pipa_pm)
+		WRITE_ONCE(ab->pipa_wake_sent, true);
+	else
+		reinit_completion(&ab->wow.wakeup_completed);
 
 	ret = ath11k_wmi_wow_host_wakeup_ind(ar);
 	if (ret) {
@@ -91,6 +143,26 @@ int ath11k_wow_wakeup(struct ath11k_base *ab)
 	}
 
 	return 0;
+}
+
+int ath11k_wow_wakeup(struct ath11k_base *ab)
+{
+	ktime_t start;
+	int ret;
+
+	if (!ab->pipa_pm)
+		return ath11k_wow_send_wakeup(ab);
+
+	start = ktime_get();
+	ret = ath11k_wow_send_wakeup(ab);
+	pipa_sleep_note(PIPA_WOW_US, ktime_us_delta(ktime_get(), start));
+	pipa_sleep_note(PIPA_WOW_RET, ret);
+	pipa_sleep_note(PIPA_WOW_REASON, READ_ONCE(ab->pipa_wake_reason));
+	pipa_sleep_note(PIPA_WOW_EARLY, READ_ONCE(ab->pipa_early_wake));
+	pipa_sleep_note(PIPA_WOW_INITIAL, READ_ONCE(ab->pipa_initial_wake));
+	pipa_sleep_note(PIPA_CE2, ath11k_pipa_ce_irqs(ab, 2) - ab->pipa_ce2);
+	pipa_sleep_note(PIPA_CE3, ath11k_pipa_ce_irqs(ab, 3) - ab->pipa_ce3);
+	return ret;
 }
 
 static int ath11k_wow_vif_cleanup(struct ath11k_vif *arvif)
@@ -671,7 +743,7 @@ static int ath11k_wow_set_keepalive(struct ath11k *ar,
 	return 0;
 }
 
-int ath11k_wow_op_suspend(struct ieee80211_hw *hw,
+static int ath11k_wow_suspend_locked(struct ieee80211_hw *hw,
 			  struct cfg80211_wowlan *wowlan)
 {
 	struct ath11k *ar = hw->priv;
@@ -693,7 +765,21 @@ int ath11k_wow_op_suspend(struct ieee80211_hw *hw,
 		goto exit;
 	}
 
-	ret =  ath11k_wow_cleanup(ar);
+	if (ar->ab->pipa_pm) {
+		struct ath11k_vif *arvif;
+
+		pipa_sleep_note(PIPA_STA_UP, 0);
+		list_for_each_entry(arvif, &ar->arvifs, list) {
+			if (arvif->vdev_type != WMI_VDEV_TYPE_STA || !arvif->is_up)
+				continue;
+			pipa_sleep_note(PIPA_STA_UP, 1);
+			pipa_sleep_note(PIPA_DTIM, arvif->vif->bss_conf.dtim_period);
+			pipa_sleep_note(PIPA_BEACON, arvif->vif->bss_conf.beacon_int);
+			break;
+		}
+	}
+
+	ret = ath11k_wow_cleanup(ar);
 	if (ret) {
 		ath11k_warn(ar->ab, "failed to clear wow wakeup events: %d\n",
 			    ret);
@@ -752,20 +838,49 @@ int ath11k_wow_op_suspend(struct ieee80211_hw *hw,
 	ret = ath11k_hif_suspend(ar->ab);
 	if (ret) {
 		ath11k_warn(ar->ab, "failed to suspend hif: %d\n", ret);
+		if (ar->ab->pipa_pm) {
+			if (ret != -EBUSY) {
+				ath11k_pipa_queue_reset(ar->ab);
+				goto exit;
+			}
+			ath11k_hif_ce_irq_enable(ar->ab);
+			ath11k_hif_irq_enable(ar->ab);
+			ath11k_dp_rx_pktlog_start(ar->ab);
+		}
 		goto wakeup;
 	}
 
 	goto exit;
 
 wakeup:
-	ath11k_wow_wakeup(ar->ab);
+	if (ath11k_wow_wakeup(ar->ab) && ar->ab->pipa_pm) {
+		ath11k_pipa_queue_reset(ar->ab);
+		goto exit;
+	}
 
 cleanup:
 	ath11k_wow_cleanup(ar);
 
 exit:
 	mutex_unlock(&ar->conf_mutex);
+	if (ar->ab->pipa_pm && ret == -EBUSY)
+		return ret;
 	return ret ? 1 : 0;
+}
+
+int ath11k_wow_op_suspend(struct ieee80211_hw *hw,
+			  struct cfg80211_wowlan *wowlan)
+{
+	struct ath11k *ar = hw->priv;
+	int ret;
+
+	if (smp_load_acquire(&ar->ab->pipa_offline))
+		return 0;
+	if (!ath11k_pipa_pm_enter(ar->ab))
+		return -EBUSY;
+	ret = ath11k_wow_suspend_locked(hw, wowlan);
+	ath11k_pipa_pm_leave(ar->ab);
+	return ret;
 }
 
 void ath11k_wow_op_set_wakeup(struct ieee80211_hw *hw, bool enabled)
@@ -781,6 +896,11 @@ int ath11k_wow_op_resume(struct ieee80211_hw *hw)
 {
 	struct ath11k *ar = hw->priv;
 	int ret;
+
+	if (smp_load_acquire(&ar->ab->pipa_offline))
+		return 0;
+	if (!ath11k_pipa_pm_enter(ar->ab))
+		return -EBUSY;
 
 	mutex_lock(&ar->conf_mutex);
 
@@ -833,7 +953,17 @@ int ath11k_wow_op_resume(struct ieee80211_hw *hw)
 	}
 
 exit:
-	if (ret) {
+	/* A failed HIF must restart through QMI, not immediately replay
+	 * mac80211 configuration against firmware that is in RDDM.
+	 */
+	if (ret && ar->ab->pipa_pm) {
+		ieee80211_stop_queues(hw);
+		ath11k_pipa_queue_reset(ar->ab);
+		/* Leave mac80211 running for ieee80211_restart_hw(). Returning
+		 * a negative status here tears down the interface before QMI.
+		 */
+		ret = 0;
+	} else if (ret) {
 		switch (ar->state) {
 		case ATH11K_STATE_ON:
 			ar->state = ATH11K_STATE_RESTARTING;
@@ -852,6 +982,7 @@ exit:
 	}
 
 	mutex_unlock(&ar->conf_mutex);
+	ath11k_pipa_pm_leave(ar->ab);
 	return ret;
 }
 

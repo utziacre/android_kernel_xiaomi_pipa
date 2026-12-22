@@ -21,6 +21,7 @@
 #include <linux/regulator/consumer.h>
 #include <linux/reset.h>
 #include <linux/slab.h>
+#include <soc/qcom/pipa-pcie.h>
 
 #include <dt-bindings/phy/phy-qcom-qmp.h>
 
@@ -5671,6 +5672,23 @@ static void qmp_pcie_init_registers(struct qmp_pcie *qmp, const struct qmp_phy_c
 
 	qmp_configure(qmp->dev, ln_shrd, tbls->ln_shrd, tbls->ln_shrd_num);
 }
+
+#ifdef CONFIG_PIPA_PCIE_DRV
+/* Only lend the two votes held from power_on until power_off. */
+bool pipa_pcie_phy_clocks(struct phy *phy, struct clk_bulk_data *clks)
+{
+	struct qmp_pcie *qmp = phy_get_drvdata(phy);
+
+	if (qmp->cfg != &sm8250_qmp_gen3x1_pciephy_cfg || qmp->skip_init ||
+	    !qmp->clks[0].clk || strcmp(qmp->clks[0].id, "aux") ||
+	    !qmp->pipe_clks[0].clk)
+		return false;
+
+	clks[0] = qmp->clks[0];
+	clks[1] = qmp->pipe_clks[0];
+	return true;
+}
+#endif
 
 static int qmp_pcie_init(struct phy *phy)
 {

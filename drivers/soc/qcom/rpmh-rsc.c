@@ -16,6 +16,7 @@
 #include <linux/ktime.h>
 #include <linux/list.h>
 #include <linux/module.h>
+#include <soc/qcom/pipa-sleep.h>
 #include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/of_irq.h>
@@ -757,8 +758,10 @@ int rpmh_rsc_write_ctrl_data(struct rsc_drv *drv, const struct tcs_request *msg)
 
 	/* find the TCS id and the command in the TCS to write to */
 	ret = find_slots(tcs, msg, &tcs_id, &cmd_id);
-	if (!ret)
+	if (!ret) {
 		__tcs_buffer_write(drv, tcs_id, cmd_id, msg);
+		pipa_sleep_vote(msg);
+	}
 
 	return ret;
 }

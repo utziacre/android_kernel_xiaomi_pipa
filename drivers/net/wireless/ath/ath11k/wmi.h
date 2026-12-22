@@ -6065,6 +6065,10 @@ struct wmi_wow_add_del_event_cmd {
 	u32 event_bitmap;
 } __packed;
 
+/* MiCode pipa-t-oss fw-api/fw/wmi_unified.h, wmi_wow_enable_cmd_fixed_param. */
+#define WMI_WOW_FLAG_ENABLE_DRV_PCIE_L1SS_SLEEP BIT(4)
+#define WMI_WOW_FLAG_SYSTEM_SUSPEND_WOW BIT(5)
+
 struct wmi_wow_enable_cmd {
 	u32 tlv_header;
 	u32 enable;
@@ -6590,7 +6594,7 @@ int ath11k_wmi_probe_resp_tmpl(struct ath11k *ar, u32 vdev_id,
 int ath11k_wmi_set_hw_mode(struct ath11k_base *ab,
 			   enum wmi_host_hw_mode_config_type mode);
 int ath11k_wmi_wow_host_wakeup_ind(struct ath11k *ar);
-int ath11k_wmi_wow_enable(struct ath11k *ar);
+int ath11k_wmi_wow_enable(struct ath11k *ar, u32 flags);
 int ath11k_wmi_scan_prob_req_oui(struct ath11k *ar,
 				 const u8 mac_addr[ETH_ALEN]);
 int ath11k_wmi_fw_dbglog_cfg(struct ath11k *ar, u32 *module_id_bitmap,

@@ -14,6 +14,7 @@
 #include <linux/module.h>
 #include <linux/slab.h>
 #include <linux/wait.h>
+#include <soc/qcom/pipa-pcie.h>
 #include "internal.h"
 #include "trace.h"
 
@@ -855,6 +856,91 @@ void mhi_pm_st_worker(struct work_struct *work)
 		kfree(itr);
 	}
 }
+
+#ifdef CONFIG_PIPA_PCIE_DRV
+/* Only the Pipa host-only path keeps dev_state at M0/M2 in host M3. */
+bool pipa_mhi_fast_suspended(struct mhi_controller *ctrl)
+{
+	bool fast;
+
+	read_lock_bh(&ctrl->pm_lock);
+	fast = ctrl->pm_state == MHI_PM_M3 &&
+	       (ctrl->dev_state == MHI_STATE_M0 || ctrl->dev_state == MHI_STATE_M2);
+	read_unlock_bh(&ctrl->pm_lock);
+	return fast;
+}
+EXPORT_SYMBOL_GPL(pipa_mhi_fast_suspended);
+
+/*
+ * MiCode pipa-t-oss DRV fast suspend. Only the host sleeps. Keep the
+ * actual device state (M0 or M2) intact and never send M3 to the EP.
+ * QCA6390 has a control ring at index 0 and no LPM client callbacks.
+ */
+int pipa_mhi_fast_suspend(struct mhi_controller *ctrl)
+{
+	struct mhi_event *ev = ctrl->mhi_event;
+	int ret = -EBUSY;
+
+	lockdep_assert_held(&ctrl->pm_mutex);
+	tasklet_disable(&ev->task);
+	write_lock_irq(&ctrl->pm_lock);
+	if (MHI_PM_IN_ERROR_STATE(ctrl->pm_state)) {
+		ret = -EIO;
+		goto out;
+	}
+	if (atomic_read(&ctrl->dev_wake) || atomic_read(&ctrl->pending_pkts) ||
+	    !MHI_IN_MISSION_MODE(ctrl->ee) || !list_empty(&ctrl->lpm_chans))
+		goto out;
+
+	if (!((ctrl->pm_state == MHI_PM_M0 && ctrl->dev_state == MHI_STATE_M0) ||
+	      (ctrl->pm_state == MHI_PM_M2 && ctrl->dev_state == MHI_STATE_M2)))
+		goto out;
+
+	/* Host-only transition under pm_lock, paired with fast_resume. */
+	ctrl->pm_state = MHI_PM_M3;
+	ret = 0;
+out:
+	write_unlock_irq(&ctrl->pm_lock);
+	tasklet_enable(&ev->task);
+	return ret;
+}
+
+int pipa_mhi_fast_resume(struct mhi_controller *ctrl)
+{
+	struct mhi_event *ev = ctrl->mhi_event;
+	int i, ret = -EIO;
+
+	lockdep_assert_held(&ctrl->pm_mutex);
+	tasklet_disable(&ev->task);
+	write_lock_irq(&ctrl->pm_lock);
+	if (ctrl->pm_state != MHI_PM_M3 || mhi_get_exec_env(ctrl) != ctrl->ee)
+		goto unlock;
+
+	if (ctrl->dev_state == MHI_STATE_M2) {
+		ctrl->pm_state = MHI_PM_M2;
+		ctrl->wake_get(ctrl, true);
+		ctrl->wake_put(ctrl, true);
+		ret = 0;
+	} else if (ctrl->dev_state == MHI_STATE_M0) {
+		ctrl->pm_state = MHI_PM_M0;
+		write_unlock_irq(&ctrl->pm_lock);
+		ret = mhi_pm_m0_transition(ctrl);
+		goto done;
+	}
+unlock:
+	write_unlock_irq(&ctrl->pm_lock);
+done:
+	tasklet_enable(&ev->task);
+	if (ret)
+		return ret;
+
+	/* MSI may have arrived while the host was not receiving events. */
+	for (i = 0; i < ctrl->total_ev_rings; i++, ev++)
+		if (!ev->offload_ev && !ev->cl_manage)
+			mhi_irq_handler(0, ev);
+	return 0;
+}
+#endif
 
 int mhi_pm_suspend(struct mhi_controller *mhi_cntrl)
 {

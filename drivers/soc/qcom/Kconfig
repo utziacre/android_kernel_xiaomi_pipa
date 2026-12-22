@@ -303,6 +303,15 @@ config QCOM_PIPA_SSR_COMPAT
 	  by mainline remoteproc references for legacy Qualcomm peripheral
 	  manager daemons on xiaomi,pipa.
 
+config PIPA_PCIE_DRV
+	bool "Pipa PCIe Wi-Fi suspend handoff"
+	depends on PM_SLEEP && RPMSG=y && SM_GCC_8250=y && QCOM_RPMH=y
+	depends on ATH11K_PCI=y && PCIE_QCOM=y && QCOM_CLK_RPMH=y
+	depends on PHY_QCOM_QMP_PCIE=y && PCIEASPM
+	help
+	  Coordinate QCA6390 M3 suspend with the ADSP pcie_drv service.
+	  Allow XO shutdown only for the PCIe-only clock tree during s2idle.
+
 config QCOM_PBS
 	tristate "PBS trigger support for Qualcomm PMICs"
 	depends on SPMI

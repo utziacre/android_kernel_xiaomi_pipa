@@ -12,6 +12,12 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/seq_file.h>
+#include <linux/suspend.h>
+#include <linux/timekeeping.h>
+#include <soc/qcom/cmd-db.h>
+#include <soc/qcom/pipa-sleep.h>
+#include <soc/qcom/tcs.h>
+#include <trace/events/power.h>
 
 #include <linux/soc/qcom/qcom_aoss.h>
 #include <linux/soc/qcom/smem.h>
@@ -90,6 +96,265 @@ struct appended_stats {
 	u32 reserved[3];
 };
 
+#if defined(CONFIG_PIPA_PCIE_DRV) && defined(CONFIG_QCOM_STATS) && defined(CONFIG_TRACEPOINTS)
+/*
+ * Pipa SM8250 has live MSG RAM counters. Only the PM notifier reads them,
+ * with devices awake. No QMP requests, periodic polling or per-cycle printk.
+ * System suspend serializes attempts. Device callbacks write separate fields,
+ * and only the last CPU writes the sleep votes while timekeeping is frozen.
+ */
+#define PIPA_ROWS 2048
+enum pipa_stat { D3, F200, F300, F768, CXSD, AOSD, DDR, SMEM_BASE,
+		 NUM_STATS = SMEM_BASE + ARRAY_SIZE(subsystems) };
+enum pipa_vote { XO, MC0, ACV, SH0, NUM_VOTES };
+
+struct pipa_row {
+	u64 boot_ms, wall_s, idle_ns;
+	s64 ticks[NUM_STATS];
+	int field[PIPA_FIELDS];
+	u32 irq, clocks, flushes, errors;
+	u32 vote[NUM_VOTES], xo_wake;
+};
+
+static DEFINE_MUTEX(pipa_log_lock);
+static struct pipa_row pipa_log[PIPA_ROWS], attempt;
+static u64 written, idle_start;
+static u32 vote_addr[NUM_VOTES];
+static void __iomem *msg_ram, *soc_base[3];
+static bool recording, in_idle;
+static struct device *stats_owner;
+
+void pipa_sleep_note(enum pipa_field field, int value)
+{
+	if (READ_ONCE(recording))
+		WRITE_ONCE(attempt.field[field], value);
+}
+
+void pipa_sleep_flush(int ret)
+{
+	if (!READ_ONCE(in_idle) || !READ_ONCE(timekeeping_suspended))
+		return;
+
+	attempt.flushes++;
+	if (ret)
+		attempt.errors++;
+	attempt.clocks |= pipa_sleep_clocks();
+}
+
+void pipa_sleep_vote(const struct tcs_request *msg)
+{
+	int i, j;
+
+	if (!READ_ONCE(in_idle) || !READ_ONCE(timekeeping_suspended))
+		return;
+
+	for (i = 0; i < msg->num_cmds; i++) {
+		const struct tcs_cmd *cmd = &msg->cmds[i];
+
+		for (j = 0; j < NUM_VOTES; j++) {
+			if (!vote_addr[j] || vote_addr[j] != cmd->addr)
+				continue;
+			if (msg->state == RPMH_SLEEP_STATE)
+				attempt.vote[j] = cmd->data;
+			else if (j == XO && msg->state == RPMH_WAKE_ONLY_STATE)
+				attempt.xo_wake = cmd->data;
+			break;
+		}
+	}
+}
+
+static void pipa_idle_trace(void *unused, const char *action, int val, bool start)
+{
+	if (!READ_ONCE(recording) || val != PM_SUSPEND_TO_IDLE ||
+	    strcmp(action, "machine_suspend"))
+		return;
+
+	if (start) {
+		idle_start = ktime_get_boottime_ns();
+		WRITE_ONCE(in_idle, true);
+	} else {
+		WRITE_ONCE(in_idle, false);
+		attempt.idle_ns += ktime_get_boottime_ns() - idle_start;
+		attempt.irq = pm_wakeup_irq();
+	}
+}
+
+/* Firmware may still be asleep at either endpoint. Reject samples
+ * taken across an update instead of charging the whole interval twice.
+ */
+static s64 pipa_smem_ticks(const struct subsystem_data *sub)
+{
+	const struct sleep_stats *stat;
+	u64 enter, exit, total, now;
+	size_t size;
+
+	if (!qcom_smem_item_in_range(sub->smem_item))
+		return -1;
+	stat = qcom_smem_get(sub->pid, sub->smem_item, &size);
+	if (IS_ERR_OR_NULL(stat) || size < sizeof(*stat))
+		return -1;
+	enter = READ_ONCE(stat->last_entered_at);
+	exit = READ_ONCE(stat->last_exited_at);
+	total = READ_ONCE(stat->accumulated);
+	now = arch_timer_read_counter();
+	rmb();
+	if (enter != READ_ONCE(stat->last_entered_at) ||
+	    exit != READ_ONCE(stat->last_exited_at) ||
+	    total != READ_ONCE(stat->accumulated) || enter > now || exit > now)
+		return -1;
+	return total + (enter > exit ? now - enter : 0);
+}
+
+static void pipa_read_counters(s64 *ticks)
+{
+	struct ddr_stats_entry data[DDR_STATS_MAX_NUM_MODES];
+	u32 n = readl_relaxed(msg_ram + DDR_STATS_NUM_MODES_ADDR);
+	int i;
+
+	for (i = 0; i < NUM_STATS; i++)
+		ticks[i] = -1;
+	for (i = 0; i < ARRAY_SIZE(subsystems); i++)
+		ticks[SMEM_BASE + i] = pipa_smem_ticks(&subsystems[i]);
+	for (i = 0; i < ARRAY_SIZE(soc_base); i++)
+		if (soc_base[i])
+			ticks[CXSD + i] = readq_relaxed(soc_base[i] +
+							offsetof(struct sleep_stats, accumulated));
+
+	if (n > ARRAY_SIZE(data) || readl_relaxed(msg_ram) != DDR_STATS_MAGIC_KEY)
+		return;
+	memcpy_fromio(data, msg_ram + DDR_STATS_ENTRY_START_ADDR, n * sizeof(*data));
+	for (i = 0; i < n; i++) {
+		u32 name = data[i].name;
+
+		if (!DDR_STATS_TYPE(name) && DDR_STATS_LPM_NAME(name) == 0xd3)
+			ticks[D3] = data[i].duration;
+		if (DDR_STATS_TYPE(name) != 1)
+			continue;
+		switch (DDR_STATS_FREQ(name)) {
+		case 200: ticks[F200] = data[i].duration; break;
+		case 300: ticks[F300] = data[i].duration; break;
+		case 768: ticks[F768] = data[i].duration; break;
+		}
+	}
+}
+
+static int pipa_pm_event(struct notifier_block *nb, unsigned long event, void *unused)
+{
+	static const char * const names[] = { "xo.lvl", "MC0", "ACV", "SH0" };
+	s64 end[NUM_STATS];
+	int i;
+
+	if (event == PM_SUSPEND_PREPARE) {
+		memset(&attempt, 0, sizeof(attempt));
+		attempt.boot_ms = ktime_to_ms(ktime_get_boottime());
+		attempt.wall_s = ktime_get_real_seconds();
+		for (i = 0; i < PIPA_FIELDS; i++)
+			attempt.field[i] = INT_MIN;
+		for (i = 0; i < NUM_VOTES; i++) {
+			if (!vote_addr[i])
+				vote_addr[i] = cmd_db_read_addr(names[i]);
+			attempt.vote[i] = U32_MAX;
+		}
+		attempt.xo_wake = U32_MAX;
+		pipa_read_counters(attempt.ticks);
+		WRITE_ONCE(recording, true);
+	} else if (event == PM_POST_SUSPEND && READ_ONCE(recording)) {
+		WRITE_ONCE(recording, false);
+		pipa_read_counters(end);
+		for (i = 0; i < NUM_STATS; i++) {
+			s64 before = attempt.ticks[i];
+
+			attempt.ticks[i] = before < 0 || end[i] < before ? -1 : end[i] - before;
+		}
+		mutex_lock(&pipa_log_lock);
+		pipa_log[written++ % PIPA_ROWS] = attempt;
+		mutex_unlock(&pipa_log_lock);
+	}
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block pipa_pm_nb = { .notifier_call = pipa_pm_event };
+
+static int pipa_sleep_show(struct seq_file *s, void *unused)
+{
+	u64 i;
+	int j;
+
+	seq_puts(s, "seq unix_s boot_ms idle_us irq d3_ticks mhz200_ticks mhz300_ticks mhz768_ticks cxsd_ticks aosd_ticks ddr_ticks mhi late rp ep handoff gate restore reclaim early fast mhi_ret wow_flags sta_up dtim beacon_tu wow_ret wow_us wow_reason wow_early wow_initial ce2_irqs ce3_irqs rddm_count flushes errors clocks xo mc0 acv sh0 xo_wake");
+	for (j = 0; j < ARRAY_SIZE(subsystems); j++)
+		seq_printf(s, " %s_ticks", subsystems[j].name);
+	seq_putc(s, '\n');
+	mutex_lock(&pipa_log_lock);
+	for (i = written > PIPA_ROWS ? written - PIPA_ROWS : 0; i < written; i++) {
+		const struct pipa_row *r = &pipa_log[i % PIPA_ROWS];
+
+		seq_printf(s, "%llu %llu %llu %llu %u", i + 1, r->wall_s, r->boot_ms,
+			   div_u64(r->idle_ns, NSEC_PER_USEC), r->irq);
+		for (j = 0; j < SMEM_BASE; j++)
+			seq_printf(s, " %lld", r->ticks[j]);
+		for (j = 0; j < PIPA_FIELDS; j++) {
+			if (r->field[j] == INT_MIN)
+				seq_puts(s, " -");
+			else
+				seq_printf(s, " %d", r->field[j]);
+		}
+		seq_printf(s, " %u %u %#x", r->flushes, r->errors, r->clocks);
+		for (j = 0; j < NUM_VOTES; j++)
+			seq_printf(s, " %#x", r->vote[j]);
+		seq_printf(s, " %#x", r->xo_wake);
+		for (j = SMEM_BASE; j < NUM_STATS; j++)
+			seq_printf(s, " %lld", r->ticks[j]);
+		seq_putc(s, '\n');
+		if (seq_has_overflowed(s))
+			break;
+	}
+	mutex_unlock(&pipa_log_lock);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(pipa_sleep);
+
+static void pipa_log_init(struct device *dev, struct dentry *root, void __iomem *reg,
+			  struct stats_data *d, const struct stats_config *cfg)
+{
+	int i;
+
+	if (!of_machine_is_compatible("xiaomi,pipa") || !cfg->ddr_stats_offset ||
+	    qcom_stats_qmp || stats_owner || IS_ERR_OR_NULL(root))
+		return;
+	msg_ram = reg + cfg->ddr_stats_offset;
+	memset(soc_base, 0, sizeof(soc_base));
+	for (i = 0; i < cfg->num_records; i++) {
+		u32 type = readl(d[i].base);
+
+		if (!memcmp(&type, "cxsd", 4))
+			soc_base[0] = d[i].base;
+		if (!memcmp(&type, "aosd", 4))
+			soc_base[1] = d[i].base;
+		if (!memcmp(&type, "ddr", 3))
+			soc_base[2] = d[i].base;
+	}
+	if (register_trace_suspend_resume(pipa_idle_trace, NULL))
+		return;
+	if (register_pm_notifier(&pipa_pm_nb)) {
+		unregister_trace_suspend_resume(pipa_idle_trace, NULL);
+		return;
+	}
+	stats_owner = dev;
+	debugfs_create_file("pipa_sleep", 0400, root, NULL, &pipa_sleep_fops);
+}
+
+static void pipa_log_remove(struct device *dev)
+{
+	if (stats_owner != dev)
+		return;
+	unregister_pm_notifier(&pipa_pm_nb);
+	unregister_trace_suspend_resume(pipa_idle_trace, NULL);
+	tracepoint_synchronize_unregister();
+	WRITE_ONCE(recording, false);
+	stats_owner = NULL;
+}
+#endif
+
 static void qcom_print_stats(struct seq_file *s, const struct sleep_stats *stat)
 {
 	u64 accumulated = stat->accumulated;
@@ -112,6 +377,8 @@ static int qcom_subsystem_sleep_stats_show(struct seq_file *s, void *unused)
 	struct sleep_stats *stat;
 
 	/* Items are allocated lazily, so lookup pointer each time */
+	if (!qcom_smem_item_in_range(subsystem->smem_item))
+		return 0;
 	stat = qcom_smem_get(subsystem->pid, subsystem->smem_item, NULL);
 	if (IS_ERR(stat))
 		return 0;
@@ -339,6 +606,9 @@ static int qcom_stats_probe(struct platform_device *pdev)
 	qcom_create_subsystem_stat_files(root, config);
 	qcom_create_soc_sleep_stat_files(root, reg, d, config);
 	qcom_create_ddr_stat_files(root, reg, config);
+#if defined(CONFIG_PIPA_PCIE_DRV) && defined(CONFIG_QCOM_STATS) && defined(CONFIG_TRACEPOINTS)
+	pipa_log_init(&pdev->dev, root, reg, d, config);
+#endif
 
 	platform_set_drvdata(pdev, root);
 
@@ -351,6 +621,9 @@ static void qcom_stats_remove(struct platform_device *pdev)
 {
 	struct dentry *root = platform_get_drvdata(pdev);
 
+#if defined(CONFIG_PIPA_PCIE_DRV) && defined(CONFIG_QCOM_STATS) && defined(CONFIG_TRACEPOINTS)
+	pipa_log_remove(&pdev->dev);
+#endif
 	debugfs_remove_recursive(root);
 }
 

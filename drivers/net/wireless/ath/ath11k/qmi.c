@@ -3224,6 +3224,12 @@ static void ath11k_qmi_driver_event_work(struct work_struct *work)
 			return;
 		}
 
+		if (smp_load_acquire(&ab->pipa_offline)) {
+			kfree(event);
+			spin_lock(&qmi->event_lock);
+			continue;
+		}
+
 		switch (event->type) {
 		case ATH11K_QMI_EVENT_SERVER_ARRIVE:
 			ret = ath11k_qmi_event_server_arrive(qmi);

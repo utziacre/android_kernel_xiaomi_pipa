@@ -5,6 +5,8 @@
  */
 
 #include <linux/msi.h>
+#include <soc/qcom/pipa-pcie.h>
+#include <soc/qcom/pipa-sleep.h>
 #include <linux/pci.h>
 #include <linux/firmware.h>
 #include <linux/of.h>
@@ -282,6 +284,11 @@ static void ath11k_mhi_op_status_cb(struct mhi_controller *mhi_cntrl,
 			break;
 		}
 
+		if (ab->pipa_pm) {
+			atomic_inc(&ab->pipa_rddm_count);
+			ath11k_pipa_queue_reset(ab);
+			break;
+		}
 		spin_lock_bh(&ab->base_lock);
 		if (!(test_bit(ATH11K_FLAG_UNREGISTERING, &ab->dev_flags)))
 			queue_work(ab->workqueue_aux, &ab->reset_work);
@@ -446,6 +453,8 @@ int ath11k_mhi_start(struct ath11k_pci *ab_pci)
 	ret = mhi_sync_power_up(ab_pci->mhi_ctrl);
 	if (ret) {
 		ath11k_warn(ab, "failed to power up mhi: %d", ret);
+		if (ab->pipa_pm)
+			mhi_unprepare_after_power_down(ab_pci->mhi_ctrl);
 		return ret;
 	}
 
@@ -471,7 +480,24 @@ int ath11k_mhi_suspend(struct ath11k_pci *ab_pci)
 	struct ath11k_base *ab = ab_pci->ab;
 	int ret;
 
-	ret = mhi_pm_suspend(ab_pci->mhi_ctrl);
+	if (ab->pipa_pm) {
+		mutex_lock(&ab_pci->mhi_ctrl->pm_mutex);
+		ab->pipa_reclaim_error = 0;
+	}
+	/* Never change the mode advertised in WOW_ENABLE to physical M3. */
+	if (ab->pipa_pm && ab->pipa_drv_wow) {
+		ret = pipa_pcie_drv_ready() ?
+			pipa_mhi_fast_suspend(ab_pci->mhi_ctrl) : -EBUSY;
+		ab->pipa_fast = !ret;
+	} else {
+		ab->pipa_fast = false;
+		ret = mhi_pm_suspend(ab_pci->mhi_ctrl);
+	}
+	if (ab->pipa_pm) {
+		pipa_sleep_note(PIPA_FAST, ab->pipa_fast);
+		ab->pipa_m3 = !ret;
+		mutex_unlock(&ab_pci->mhi_ctrl->pm_mutex);
+	}
 	if (ret) {
 		ath11k_warn(ab, "failed to suspend mhi: %d", ret);
 		return ret;
@@ -489,7 +515,40 @@ int ath11k_mhi_resume(struct ath11k_pci *ab_pci)
 	 * are not in M3 state but they are functional. So just ignore
 	 * the MHI state while resuming.
 	 */
+	struct mhi_controller *ctrl = ab_pci->mhi_ctrl;
+	struct pipa_l0_guard guard;
+	u32 saved_timeout;
+
+	if (ab->pipa_pm) {
+		mutex_lock(&ctrl->pm_mutex);
+		/* Do not issue M3_EXIT on a fresh M0 controller after reset. */
+		if (!ab->pipa_m3 || ab->pipa_reclaim_error) {
+			ret = ab->pipa_reclaim_error ?: -EIO;
+			goto unlock;
+		}
+		ab->pipa_m3 = false;
+		ret = pipa_pcie_hold_l0(ab_pci->pdev, &guard);
+		if (ret)
+			goto unlock;
+		if (ab->pipa_fast) {
+			ret = pipa_mhi_fast_resume(ctrl);
+			if (!ret)
+				dev_info_once(ab->dev, "pipa: DRV fast resume complete\n");
+			goto release;
+		}
+	}
+	saved_timeout = ctrl->timeout_ms;
+
+	ab_pci->mhi_ctrl->timeout_ms = min_t(u32, saved_timeout, 4000);
 	ret = mhi_pm_resume_force(ab_pci->mhi_ctrl);
+	ab_pci->mhi_ctrl->timeout_ms = saved_timeout;
+	if (ab->pipa_pm) {
+release:
+		pipa_pcie_release_l0(&guard);
+unlock:
+		pipa_sleep_note(PIPA_MHI_RET, ret);
+		mutex_unlock(&ctrl->pm_mutex);
+	}
 	if (ret) {
 		ath11k_warn(ab, "failed to resume mhi: %d", ret);
 		return ret;

@@ -19,6 +19,8 @@
 #include <linux/wait.h>
 
 #include <soc/qcom/rpmh.h>
+#include <soc/qcom/pipa-pcie.h>
+#include <soc/qcom/pipa-sleep.h>
 
 #include "rpmh-internal.h"
 
@@ -467,6 +469,7 @@ static int send_single(struct rpmh_ctrlr *ctrlr, enum rpmh_state state,
  */
 int rpmh_flush(struct rpmh_ctrlr *ctrlr)
 {
+	u32 sleep_xo = pipa_pcie_sleep_xo();
 	struct cache_req *p;
 	int ret = 0;
 
@@ -479,6 +482,9 @@ int rpmh_flush(struct rpmh_ctrlr *ctrlr)
 	 */
 	if (!spin_trylock(&ctrlr->cache_lock))
 		return -EBUSY;
+
+	if (sleep_xo)
+		ctrlr->dirty = true;
 
 	if (!ctrlr->dirty) {
 		pr_debug("Skipping flush, TCS has latest data.\n");
@@ -494,6 +500,18 @@ int rpmh_flush(struct rpmh_ctrlr *ctrlr)
 		goto exit;
 
 	list_for_each_entry(p, &ctrlr->cache, list) {
+		/* Program this sleep set only. Keep the original cached vote. */
+		if (sleep_xo && p->addr == sleep_xo && p->sleep_val == 3 &&
+		    p->wake_val == 3) {
+			ret = send_single(ctrlr, RPMH_SLEEP_STATE, p->addr, 0);
+			if (ret)
+				goto exit;
+			ret = send_single(ctrlr, RPMH_WAKE_ONLY_STATE, p->addr,
+					  p->wake_val);
+			if (ret)
+				goto exit;
+			continue;
+		}
 		if (!is_req_valid(p)) {
 			pr_debug("%s: skipping RPMH req: a:%#x s:%#x w:%#x",
 				 __func__, p->addr, p->sleep_val, p->wake_val);
@@ -509,11 +527,13 @@ int rpmh_flush(struct rpmh_ctrlr *ctrlr)
 			goto exit;
 	}
 
-	ctrlr->dirty = false;
+	/* Rebuild normal votes before the next idle outside this handoff. */
+	ctrlr->dirty = !!sleep_xo;
 
 write_next_wakeup:
 	rpmh_rsc_write_next_wakeup(ctrlr_to_drv(ctrlr));
 exit:
+	pipa_sleep_flush(ret);
 	spin_unlock(&ctrlr->cache_lock);
 	return ret;
 }

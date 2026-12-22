@@ -8659,6 +8659,11 @@ static void ath11k_wmi_event_wow_wakeup_host(struct ath11k_base *ab, struct sk_b
 
 	ath11k_dbg(ab, ATH11K_DBG_WMI, "event wow wakeup host");
 
+	if (ab->pipa_pm) {
+		WRITE_ONCE(ab->pipa_wake_reason, ev.wake_reason);
+		if (!READ_ONCE(ab->pipa_wake_sent))
+			WRITE_ONCE(ab->pipa_early_wake, true);
+	}
 	complete(&ab->wow.wakeup_completed);
 }
 
@@ -9039,6 +9044,11 @@ static void ath11k_wmi_tlv_op_rx(struct ath11k_base *ab, struct sk_buff *skb)
 	case WMI_VDEV_DELETE_RESP_EVENTID:
 		ath11k_vdev_delete_resp_event(ab, skb);
 		break;
+	case WMI_WOW_INITIAL_WAKEUP_EVENTID:
+		/* A wake request is not a HOSTWAKEUP acknowledgement. */
+		if (ab->pipa_pm)
+			WRITE_ONCE(ab->pipa_initial_wake, true);
+		break;
 	case WMI_WOW_WAKEUP_HOST_EVENTID:
 		ath11k_wmi_event_wow_wakeup_host(ab, skb);
 		break;
@@ -9398,7 +9408,7 @@ int ath11k_wmi_wow_host_wakeup_ind(struct ath11k *ar)
 	return ret;
 }
 
-int ath11k_wmi_wow_enable(struct ath11k *ar)
+int ath11k_wmi_wow_enable(struct ath11k *ar, u32 flags)
 {
 	struct wmi_wow_enable_cmd *cmd;
 	struct sk_buff *skb;
@@ -9415,6 +9425,7 @@ int ath11k_wmi_wow_enable(struct ath11k *ar)
 
 	cmd->enable = 1;
 	cmd->pause_iface_config = WOW_IFACE_PAUSE_ENABLED;
+	cmd->flags = flags;
 	ath11k_dbg(ar->ab, ATH11K_DBG_WMI, "tlv wow enable\n");
 
 	ret = ath11k_wmi_cmd_send(ar->wmi, skb, WMI_WOW_ENABLE_CMDID);

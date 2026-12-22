@@ -318,6 +318,28 @@ static void ath11k_dp_service_mon_ring(struct timer_list *t)
 		  msecs_to_jiffies(ATH11K_MON_TIMER_INTERVAL));
 }
 
+/* Pipa has one pdev. During restart its LMAC rings are zeroed before
+ * the replacement firmware reattaches them. Never purge an empty ring.
+ */
+static bool ath11k_pipa_mon_ready(struct ath11k_base *ab)
+{
+	struct ath11k *ar = ab->pdevs[0].ar;
+	int i;
+
+	if (!ar)
+		return false;
+	for (i = 0; i < ab->hw_params.num_rxdma_per_pdev; i++) {
+		int idx = ath11k_hw_mac_id_to_srng_id(&ab->hw_params, i);
+		struct dp_rxdma_ring *rx = &ar->dp.rx_mon_status_refill_ring[idx];
+		struct hal_srng *ring = &ab->hal.srng_list[rx->refill_buf_ring.ring_id];
+
+		if (!ring->initialized || ring->ring_dir != HAL_SRNG_DIR_SRC ||
+		    !ring->u.src_ring.tp_addr)
+			return false;
+	}
+	return true;
+}
+
 static int ath11k_dp_purge_mon_ring(struct ath11k_base *ab)
 {
 	int i, reaped = 0;
@@ -5794,6 +5816,9 @@ int ath11k_dp_rx_pktlog_start(struct ath11k_base *ab)
 int ath11k_dp_rx_pktlog_stop(struct ath11k_base *ab, bool stop_timer)
 {
 	int ret;
+
+	if (ab->pipa_pm && !ath11k_pipa_mon_ready(ab))
+		return -EBUSY;
 
 	if (stop_timer)
 		timer_delete_sync(&ab->mon_reap_timer);

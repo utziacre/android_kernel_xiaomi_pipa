@@ -288,6 +288,7 @@ enum ath11k_dev_flags {
 	ATH11K_FLAG_DEVICE_INIT_DONE,
 	ATH11K_FLAG_MULTI_MSI_VECTORS,
 	ATH11K_FLAG_FTM_SEGMENTED,
+	ATH11K_FLAG_PIPA_RESET_PENDING,
 };
 
 enum ath11k_monitor_flags {
@@ -959,6 +960,20 @@ struct ath11k_base {
 	struct ath11k_hal hal;
 	/* To synchronize core_start/core_stop */
 	struct mutex core_lock;
+	/* Exclude suspend ring access while Pipa recovery rebuilds the DP. */
+	struct mutex pipa_pm_lock;
+	bool pipa_pm;
+	bool pipa_m3;
+	bool pipa_fast;
+	bool pipa_drv_wow;
+	bool pipa_wake_sent;
+	bool pipa_initial_wake;
+	bool pipa_early_wake;
+	int pipa_wake_reason;
+	u32 pipa_ce2, pipa_ce3;
+	atomic_t pipa_rddm_count;
+	bool pipa_offline;
+	int pipa_reclaim_error;
 	/* Protects data like peers */
 	spinlock_t base_lock;
 	struct ath11k_pdev pdevs[MAX_RADIOS];
@@ -1283,6 +1298,9 @@ void ath11k_core_free_bdf(struct ath11k_base *ab, struct ath11k_board_data *bd);
 int ath11k_core_check_dt(struct ath11k_base *ath11k);
 int ath11k_core_check_smbios(struct ath11k_base *ab);
 void ath11k_core_halt(struct ath11k *ar);
+bool ath11k_pipa_pm_enter(struct ath11k_base *ab);
+void ath11k_pipa_pm_leave(struct ath11k_base *ab);
+void ath11k_pipa_queue_reset(struct ath11k_base *ab);
 int ath11k_core_resume_early(struct ath11k_base *ab);
 int ath11k_core_resume(struct ath11k_base *ab);
 int ath11k_core_suspend(struct ath11k_base *ab);

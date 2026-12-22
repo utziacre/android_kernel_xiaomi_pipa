@@ -10,6 +10,8 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
+#include <soc/qcom/pipa-pcie.h>
+#include <soc/qcom/pipa-sleep.h>
 
 #include <dt-bindings/clock/qcom,gcc-sm8250.h>
 
@@ -3686,3 +3688,52 @@ module_exit(gcc_sm8250_exit);
 
 MODULE_DESCRIPTION("QTI GCC SM8250 Driver");
 MODULE_LICENSE("GPL v2");
+
+#ifdef CONFIG_PIPA_PCIE_DRV
+/* Resolve the live tree before noirq. The final vote check cannot sleep. */
+struct clk_hw *pipa_pcie_xo_parent(void)
+{
+	struct clk_hw *aux = &gcc_pcie_0_aux_clk_src.clkr.hw;
+	struct clk_hw *ref = &gcc_pcie_phy_refgen_clk_src.clkr.hw;
+	struct clk_hw *pll = &gpll0.clkr.hw;
+	struct clk_hw *xo = clk_hw_get_parent(aux);
+
+	if (!xo || strcmp(clk_hw_get_name(xo), "bi_tcxo") ||
+	    clk_hw_get_parent(ref) != pll || clk_hw_get_parent(pll) != xo)
+		return NULL;
+	return xo;
+}
+
+bool pipa_pcie_only_xo_user(struct clk_hw *xo)
+{
+	unsigned int aux = __clk_get_enable_count(gcc_pcie_0_aux_clk_src.clkr.hw.clk);
+
+	/* RC and PHY drop AUX together. Reject partial or foreign votes. */
+	return (aux == 0 || aux == 2) &&
+	       __clk_get_enable_count(xo->clk) == 1 + !!aux &&
+	       __clk_get_enable_count(gpll0.clkr.hw.clk) == 1 &&
+	       __clk_get_enable_count(gcc_pcie_phy_refgen_clk_src.clkr.hw.clk) == 1 &&
+	       __clk_get_enable_count(gcc_pcie0_phy_refgen_clk.clkr.hw.clk) == 1;
+}
+#endif
+
+#if defined(CONFIG_PIPA_PCIE_DRV) && defined(CONFIG_QCOM_STATS) && defined(CONFIG_TRACEPOINTS)
+/* Sample software votes only. No MMIO or clock tree changes in atomic idle. */
+u32 pipa_sleep_clocks(void)
+{
+	struct clk_branch * const branches[] = {
+		&gcc_pcie_0_aux_clk, &gcc_pcie_phy_aux_clk, &gcc_pcie_0_pipe_clk,
+		&gcc_pcie_0_mstr_axi_clk, &gcc_pcie_0_cfg_ahb_clk,
+		&gcc_pcie_0_slv_axi_clk, &gcc_pcie_0_slv_q2a_axi_clk,
+		&gcc_pcie0_phy_refgen_clk, &gcc_pcie_wifi_clkref_en,
+		&gcc_aggre_noc_pcie_tbu_clk, &gcc_ddrss_pcie_sf_tbu_clk,
+	};
+	u32 mask = 0;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(branches); i++)
+		if (__clk_get_enable_count(branches[i]->clkr.hw.clk))
+			mask |= BIT(i);
+	return mask;
+}
+#endif

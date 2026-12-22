@@ -718,6 +718,13 @@ void *qcom_smem_get(unsigned int host, unsigned int item, size_t *size)
 }
 EXPORT_SYMBOL_GPL(qcom_smem_get);
 
+/* Optional statistics vary with firmware and may exceed the SMEM TOC. */
+bool qcom_smem_item_in_range(unsigned int item)
+{
+	return __smem && item < __smem->item_count;
+}
+EXPORT_SYMBOL_GPL(qcom_smem_item_in_range);
+
 /**
  * qcom_smem_get_free_space() - retrieve amount of free space in a partition
  * @host:	the remote processor identifying a partition, or -1

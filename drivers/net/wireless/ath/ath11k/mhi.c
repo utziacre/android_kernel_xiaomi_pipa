@@ -286,6 +286,8 @@ static void ath11k_mhi_op_status_cb(struct mhi_controller *mhi_cntrl,
 
 		if (ab->pipa_pm) {
 			atomic_inc(&ab->pipa_rddm_count);
+			if (READ_ONCE(ab->is_reset))
+				complete(&ab->pipa_fw_init);
 			ath11k_pipa_queue_reset(ab);
 			break;
 		}
@@ -516,7 +518,7 @@ int ath11k_mhi_resume(struct ath11k_pci *ab_pci)
 	 * the MHI state while resuming.
 	 */
 	struct mhi_controller *ctrl = ab_pci->mhi_ctrl;
-	struct pipa_l0_guard guard;
+	struct pipa_l0_guard *guard = &ab_pci->pipa_resume_guard;
 	u32 saved_timeout;
 
 	if (ab->pipa_pm) {
@@ -527,13 +529,15 @@ int ath11k_mhi_resume(struct ath11k_pci *ab_pci)
 			goto unlock;
 		}
 		ab->pipa_m3 = false;
-		ret = pipa_pcie_hold_l0(ab_pci->pdev, &guard);
+		ret = pipa_pcie_hold_l0(ab_pci->pdev, guard);
 		if (ret)
 			goto unlock;
 		if (ab->pipa_fast) {
-			ret = pipa_mhi_fast_resume(ctrl);
-			if (!ret)
-				dev_info_once(ab->dev, "pipa: DRV fast resume complete\n");
+			ret = pipa_mhi_fast_resume_get(ctrl);
+			if (!ret) {
+				dev_info_once(ab->dev, "pipa: DRV fast resume M0 confirmed\n");
+				goto unlock;
+			}
 			goto release;
 		}
 	}
@@ -544,7 +548,7 @@ int ath11k_mhi_resume(struct ath11k_pci *ab_pci)
 	ab_pci->mhi_ctrl->timeout_ms = saved_timeout;
 	if (ab->pipa_pm) {
 release:
-		pipa_pcie_release_l0(&guard);
+		pipa_pcie_release_l0(guard);
 unlock:
 		pipa_sleep_note(PIPA_MHI_RET, ret);
 		mutex_unlock(&ctrl->pm_mutex);

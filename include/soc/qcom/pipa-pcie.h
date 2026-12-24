@@ -22,7 +22,8 @@ struct pipa_l0_guard {
 bool pipa_mhi_fast_suspended(struct mhi_controller *ctrl);
 bool pipa_pcie_drv_ready(void);
 int pipa_mhi_fast_suspend(struct mhi_controller *ctrl);
-int pipa_mhi_fast_resume(struct mhi_controller *ctrl);
+int pipa_mhi_fast_resume_get(struct mhi_controller *ctrl);
+void pipa_mhi_fast_resume_put(struct mhi_controller *ctrl);
 int pipa_pcie_hold_l0(struct pci_dev *pdev, struct pipa_l0_guard *guard);
 void pipa_pcie_release_l0(struct pipa_l0_guard *guard);
 bool pipa_pcie_gate_allowed(struct pci_host_bridge *bridge);
@@ -38,7 +39,8 @@ u32 pipa_pcie_sleep_xo(void);
 static inline bool pipa_mhi_fast_suspended(struct mhi_controller *ctrl) { return false; }
 static inline bool pipa_pcie_drv_ready(void) { return false; }
 static inline int pipa_mhi_fast_suspend(struct mhi_controller *ctrl) { return -EOPNOTSUPP; }
-static inline int pipa_mhi_fast_resume(struct mhi_controller *ctrl) { return -EOPNOTSUPP; }
+static inline int pipa_mhi_fast_resume_get(struct mhi_controller *ctrl) { return -EOPNOTSUPP; }
+static inline void pipa_mhi_fast_resume_put(struct mhi_controller *ctrl) {}
 static inline int pipa_pcie_handoff(struct pci_dev *pdev) { return -EOPNOTSUPP; }
 static inline int pipa_pcie_reclaim(void) { return 0; }
 static inline int pipa_pcie_hold_l0(struct pci_dev *pdev, struct pipa_l0_guard *guard)

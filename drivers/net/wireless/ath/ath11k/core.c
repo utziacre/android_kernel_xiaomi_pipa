@@ -1201,7 +1201,8 @@ static int ath11k_core_suspend_wow(struct ath11k_base *ab)
 			ath11k_hif_ce_irq_enable(ab);
 			ath11k_hif_irq_enable(ab);
 			ath11k_dp_rx_pktlog_start(ab);
-			ath11k_wow_wakeup(ab);
+			if (ath11k_wow_wakeup(ab))
+				ath11k_pipa_queue_reset(ab);
 		} else if (ab->pipa_pm) {
 			ath11k_pipa_queue_reset(ab);
 		}
@@ -1349,7 +1350,7 @@ static int ath11k_core_resume_default(struct ath11k_base *ab)
 	return ret;
 }
 
-static int ath11k_core_resume_wow(struct ath11k_base *ab)
+int ath11k_core_resume_wow(struct ath11k_base *ab)
 {
 	int ret;
 
@@ -1366,16 +1367,17 @@ static int ath11k_core_resume_wow(struct ath11k_base *ab)
 	if (ret) {
 		ath11k_warn(ab, "failed to start rx pktlog during resume: %d\n",
 			    ret);
-		return ret;
+		goto out;
 	}
 
 	ret = ath11k_wow_wakeup(ab);
-	if (ret) {
-		ath11k_warn(ab, "failed to wakeup wow during resume: %d\n", ret);
-		return ret;
-	}
+	if (ret)
+		ath11k_warn(ab, "failed to wakeup from wow: %d\n", ret);
 
-	return 0;
+out:
+	if (ab->hif.ops->resume_complete)
+		ab->hif.ops->resume_complete(ab);
+	return ret;
 }
 
 int ath11k_core_resume(struct ath11k_base *ab)
@@ -2086,7 +2088,8 @@ err_spectral_unregister:
 err_thermal_unregister:
 	ath11k_thermal_unregister(ab);
 err_mac_unregister:
-	ath11k_mac_unregister(ab);
+	if (!ab->pipa_pm || !ab->is_reset)
+		ath11k_mac_unregister(ab);
 err_dp_pdev_free:
 	ath11k_dp_pdev_free(ab);
 err_pdev_debug:
@@ -2244,7 +2247,8 @@ static int ath11k_core_start(struct ath11k_base *ab)
 err_reo_cleanup:
 	ath11k_dp_pdev_reo_cleanup(ab);
 err_mac_destroy:
-	ath11k_mac_destroy(ab);
+	if (!ab->pipa_pm || !ab->is_reset)
+		ath11k_mac_destroy(ab);
 err_hif_stop:
 	ath11k_hif_stop(ab);
 err_wmi_detach:
@@ -2253,24 +2257,7 @@ err_wmi_detach:
 	return ret;
 }
 
-static int ath11k_core_start_firmware(struct ath11k_base *ab,
-				      enum ath11k_firmware_mode mode)
-{
-	int ret;
-
-	ath11k_ce_get_shadow_config(ab, &ab->qmi.ce_cfg.shadow_reg_v2,
-				    &ab->qmi.ce_cfg.shadow_reg_v2_len);
-
-	ret = ath11k_qmi_firmware_start(ab, mode);
-	if (ret) {
-		ath11k_err(ab, "failed to send firmware start: %d\n", ret);
-		return ret;
-	}
-
-	return ret;
-}
-
-int ath11k_core_qmi_firmware_ready(struct ath11k_base *ab)
+static int ath11k_core_start_firmware(struct ath11k_base *ab)
 {
 	int ret;
 
@@ -2288,11 +2275,17 @@ int ath11k_core_qmi_firmware_ready(struct ath11k_base *ab)
 		return -EINVAL;
 	}
 
-	ret = ath11k_core_start_firmware(ab, ab->fw_mode);
-	if (ret) {
+	ath11k_ce_get_shadow_config(ab, &ab->qmi.ce_cfg.shadow_reg_v2,
+				    &ab->qmi.ce_cfg.shadow_reg_v2_len);
+	ret = ath11k_qmi_firmware_start(ab, ab->fw_mode);
+	if (ret)
 		ath11k_err(ab, "failed to start firmware: %d\n", ret);
-		return ret;
-	}
+	return ret;
+}
+
+static int ath11k_core_start_datapath(struct ath11k_base *ab)
+{
+	int ret;
 
 	ret = ath11k_ce_init_pipes(ab);
 	if (ret) {
@@ -2328,7 +2321,8 @@ int ath11k_core_qmi_firmware_ready(struct ath11k_base *ab)
 
 err_core_stop:
 	ath11k_core_stop(ab);
-	ath11k_mac_destroy(ab);
+	if (!ab->pipa_pm || !ab->is_reset)
+		ath11k_mac_destroy(ab);
 err_dp_free:
 	ath11k_dp_free(ab);
 	mutex_unlock(&ab->core_lock);
@@ -2338,13 +2332,32 @@ err_firmware_stop:
 	return ret;
 }
 
-static int ath11k_core_reconfigure_on_crash(struct ath11k_base *ab)
+int ath11k_core_qmi_firmware_ready(struct ath11k_base *ab)
 {
 	int ret;
 
+	ret = ath11k_core_start_firmware(ab);
+	if (ret)
+		return ret;
+
+	return ath11k_core_start_datapath(ab);
+}
+
+static void ath11k_core_disable_irqs(struct ath11k_base *ab)
+{
+	/* WoW disables both before MHI suspend. If resume failed before
+	 * re-enabling them, a second disable masks the new FW's HTT reply.
+	 */
+	if (!ab->pipa_pm || test_bit(ATH11K_FLAG_EXT_IRQ_ENABLED, &ab->dev_flags))
+		ath11k_hif_irq_disable(ab);
+	if (!ab->pipa_pm || test_bit(ATH11K_FLAG_CE_IRQ_ENABLED, &ab->dev_flags))
+		ath11k_hif_ce_irq_disable(ab);
+}
+
+static void ath11k_core_reconfigure_prepare(struct ath11k_base *ab)
+{
 	mutex_lock(&ab->core_lock);
-	ath11k_hif_irq_disable(ab);
-	ath11k_hif_ce_irq_disable(ab);
+	ath11k_core_disable_irqs(ab);
 	ath11k_thermal_unregister(ab);
 	ath11k_dp_pdev_free(ab);
 	ath11k_cfr_deinit(ab);
@@ -2358,7 +2371,13 @@ static int ath11k_core_reconfigure_on_crash(struct ath11k_base *ab)
 	ath11k_hal_srng_clear(ab);
 
 	ab->free_vdev_map = (1LL << (ab->num_radios * TARGET_NUM_VDEVS(ab))) - 1;
+}
 
+static int ath11k_core_reconfigure_on_crash(struct ath11k_base *ab)
+{
+	int ret;
+
+	ath11k_core_reconfigure_prepare(ab);
 	clear_bit(ATH11K_FLAG_CRASH_FLUSH, &ab->dev_flags);
 
 	ret = ath11k_core_qmi_firmware_ready(ab);
@@ -2570,10 +2589,7 @@ static void ath11k_pipa_recovery_failed(struct ath11k_base *ab, bool powered)
 {
 	set_bit(ATH11K_FLAG_CRASH_FLUSH, &ab->dev_flags);
 	if (powered) {
-		if (test_bit(ATH11K_FLAG_EXT_IRQ_ENABLED, &ab->dev_flags))
-			ath11k_hif_irq_disable(ab);
-		if (test_bit(ATH11K_FLAG_CE_IRQ_ENABLED, &ab->dev_flags))
-			ath11k_hif_ce_irq_disable(ab);
+		ath11k_core_disable_irqs(ab);
 		ath11k_hif_power_down(ab, false);
 	}
 	smp_store_release(&ab->pipa_offline, true);
@@ -2586,27 +2602,8 @@ static void ath11k_pipa_recovery_failed(struct ath11k_base *ab, bool powered)
 	ath11k_err(ab, "pipa: recovery failed, radio offline until reboot\n");
 }
 
-static void ath11k_core_restart(struct work_struct *work)
+static void ath11k_core_restart_complete(struct ath11k_base *ab)
 {
-	struct ath11k_base *ab = container_of(work, struct ath11k_base, restart_work);
-	int ret;
-
-	if (ab->pipa_pm) {
-		if (smp_load_acquire(&ab->pipa_offline))
-			return;
-		mutex_lock(&ab->pipa_pm_lock);
-		set_bit(ATH11K_FLAG_RECOVERY, &ab->dev_flags);
-		ab->pipa_m3 = false;
-		mutex_unlock(&ab->pipa_pm_lock);
-	}
-	ret = ath11k_core_reconfigure_on_crash(ab);
-	if (ret) {
-		ath11k_err(ab, "failed to reconfigure driver on crash recovery\n");
-		if (ab->pipa_pm && ab->is_reset)
-			ath11k_pipa_recovery_failed(ab, true);
-		return;
-	}
-
 	if (ab->is_reset) {
 		complete_all(&ab->reconfigure_complete);
 		/* An OFF radio gets no mac80211 reconfig_complete callback. */
@@ -2624,6 +2621,100 @@ static void ath11k_core_restart(struct work_struct *work)
 		clear_bit(ATH11K_FLAG_PIPA_RESET_PENDING, &ab->dev_flags);
 
 	complete(&ab->restart_completed);
+}
+
+static void ath11k_core_restart(struct work_struct *work)
+{
+	struct ath11k_base *ab = container_of(work, struct ath11k_base, restart_work);
+	int ret;
+
+	if (ab->pipa_pm) {
+		if (smp_load_acquire(&ab->pipa_offline))
+			return;
+		if (test_bit(ATH11K_FLAG_PIPA_RESET_PENDING, &ab->dev_flags))
+			return;
+		mutex_lock(&ab->pipa_pm_lock);
+		set_bit(ATH11K_FLAG_RECOVERY, &ab->dev_flags);
+		ab->pipa_m3 = false;
+		mutex_unlock(&ab->pipa_pm_lock);
+	}
+	ret = ath11k_core_reconfigure_on_crash(ab);
+	if (ret) {
+		ath11k_err(ab, "failed to reconfigure driver on crash recovery\n");
+		return;
+	}
+
+	ath11k_core_restart_complete(ab);
+}
+
+static void ath11k_pipa_restart(struct ath11k_base *ab)
+{
+	bool powered = true, prepared = false;
+	int attempt, rddm, ret = -EIO;
+
+	ath11k_core_disable_irqs(ab);
+	for (attempt = 1; attempt <= ATH11K_PIPA_FW_ATTEMPTS; attempt++) {
+		if (test_bit(ATH11K_FLAG_UNREGISTERING, &ab->dev_flags)) {
+			ret = -ESHUTDOWN;
+			break;
+		}
+		if (attempt > 1)
+			ath11k_warn(ab, "pipa: retrying firmware boot (%d/%d) after %d\n",
+				    attempt, ATH11K_PIPA_FW_ATTEMPTS, ret);
+
+		set_bit(ATH11K_FLAG_CRASH_FLUSH, &ab->dev_flags);
+		if (powered)
+			ath11k_hif_power_down(ab, false);
+		flush_work(&ab->qmi.handle.work);
+		flush_work(&ab->qmi.event_work);
+		WRITE_ONCE(ab->pipa_server_ready, false);
+		reinit_completion(&ab->pipa_fw_init);
+		rddm = atomic_read(&ab->pipa_rddm_count);
+
+		ret = ath11k_hif_power_up(ab);
+		powered = !ret;
+		if (ret)
+			continue;
+
+		if (!wait_for_completion_timeout(&ab->pipa_fw_init, ATH11K_RESET_TIMEOUT_HZ)) {
+			ath11k_err(ab, "pipa: firmware init timed out\n");
+			ret = -ETIMEDOUT;
+			continue;
+		}
+		if (!READ_ONCE(ab->pipa_server_ready) ||
+		    rddm != atomic_read(&ab->pipa_rddm_count)) {
+			ret = -EIO;
+			continue;
+		}
+
+		if (!prepared) {
+			ath11k_hal_dump_srng_stats(ab);
+			ath11k_core_reconfigure_prepare(ab);
+			prepared = true;
+		}
+
+		clear_bit(ATH11K_FLAG_CRASH_FLUSH, &ab->dev_flags);
+		ret = ath11k_core_start_firmware(ab);
+		if (!ret && (!READ_ONCE(ab->pipa_server_ready) ||
+			     rddm != atomic_read(&ab->pipa_rddm_count)))
+			ret = -EIO;
+		if (!ret)
+			break;
+	}
+
+	if (!ret)
+		ret = ath11k_core_start_datapath(ab);
+	if (!ret && rddm != atomic_read(&ab->pipa_rddm_count))
+		ret = -EIO;
+	if (ret) {
+		ath11k_err(ab, "pipa: firmware recovery failed: %d\n", ret);
+		ath11k_pipa_recovery_failed(ab, powered);
+		return;
+	}
+
+	ath11k_info(ab, "pipa: firmware rebuilt on attempt %d\n", attempt);
+	clear_bit(ATH11K_FLAG_RECOVERY, &ab->dev_flags);
+	ath11k_core_restart_complete(ab);
 }
 
 static void ath11k_core_reset(struct work_struct *work)
@@ -2680,8 +2771,9 @@ static void ath11k_core_reset(struct work_struct *work)
 		mutex_lock(&ab->pipa_pm_lock);
 		ab->pipa_m3 = false;
 		mutex_unlock(&ab->pipa_pm_lock);
+		cancel_work_sync(&ab->restart_work);
 	}
-	ab->is_reset = true;
+	WRITE_ONCE(ab->is_reset, true);
 	atomic_set(&ab->recovery_count, 0);
 	reinit_completion(&ab->recovery_start);
 	atomic_set(&ab->recovery_start_count, 0);
@@ -2699,33 +2791,16 @@ static void ath11k_core_reset(struct work_struct *work)
 		wait_for_completion_timeout(&ab->recovery_start,
 					    ATH11K_RECOVER_START_TIMEOUT_HZ);
 
-	/* WoW disables both before MHI suspend. If resume failed before
-	 * re-enabling them, a second disable masks the new FW's HTT reply.
-	 */
-	if (!ab->pipa_pm || test_bit(ATH11K_FLAG_EXT_IRQ_ENABLED, &ab->dev_flags))
-		ath11k_hif_irq_disable(ab);
-	if (!ab->pipa_pm || test_bit(ATH11K_FLAG_CE_IRQ_ENABLED, &ab->dev_flags))
-		ath11k_hif_ce_irq_disable(ab);
-	ath11k_hif_power_down(ab, false);
-	if (ath11k_hif_power_up(ab) && ab->pipa_pm) {
-		ath11k_pipa_recovery_failed(ab, false);
+	if (ab->pipa_pm) {
+		ath11k_pipa_restart(ab);
 		return;
 	}
 
-	/* The QMI event and restart run on separate queues. Serialize a
-	 * missing FW_INIT_DONE timeout with a possibly late restart.
-	 */
-	if (ab->pipa_pm &&
-	    !wait_for_completion_timeout(&ab->reconfigure_complete,
-					 ATH11K_RESET_TIMEOUT_HZ)) {
-		disable_work_sync(&ab->restart_work);
-		if (!completion_done(&ab->reconfigure_complete)) {
-			ath11k_err(ab, "pipa: firmware restart timed out\n");
-			ath11k_pipa_recovery_failed(ab, true);
-			return;
-		}
-		enable_work(&ab->restart_work);
-	}
+	ath11k_hif_irq_disable(ab);
+	ath11k_hif_ce_irq_disable(ab);
+
+	ath11k_hif_power_down(ab, false);
+	ath11k_hif_power_up(ab);
 
 	ath11k_dbg(ab, ATH11K_DBG_BOOT, "reset started\n");
 }
@@ -2896,6 +2971,7 @@ struct ath11k_base *ath11k_core_alloc(struct device *dev, size_t priv_size,
 	mutex_init(&ab->vdev_id_11d_lock);
 	init_completion(&ab->reset_complete);
 	init_completion(&ab->reconfigure_complete);
+	init_completion(&ab->pipa_fw_init);
 	init_completion(&ab->recovery_start);
 
 	INIT_LIST_HEAD(&ab->peers);

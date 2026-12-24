@@ -3235,12 +3235,17 @@ static void ath11k_qmi_driver_event_work(struct work_struct *work)
 			ret = ath11k_qmi_event_server_arrive(qmi);
 			if (ret < 0)
 				set_bit(ATH11K_FLAG_QMI_FAIL, &ab->dev_flags);
+			else if (ab->pipa_pm && READ_ONCE(ab->is_reset))
+				WRITE_ONCE(ab->pipa_server_ready, true);
 			break;
 		case ATH11K_QMI_EVENT_SERVER_EXIT:
+			if (ab->pipa_pm)
+				WRITE_ONCE(ab->pipa_server_ready, false);
 			set_bit(ATH11K_FLAG_CRASH_FLUSH, &ab->dev_flags);
 			set_bit(ATH11K_FLAG_RECOVERY, &ab->dev_flags);
 
-			if (!ab->is_reset)
+			if (!READ_ONCE(ab->is_reset) &&
+			    !test_bit(ATH11K_FLAG_PIPA_RESET_PENDING, &ab->dev_flags))
 				ath11k_core_pre_reconfigure_recovery(ab);
 			break;
 		case ATH11K_QMI_EVENT_REQUEST_MEM:
@@ -3264,6 +3269,13 @@ static void ath11k_qmi_driver_event_work(struct work_struct *work)
 
 			break;
 		case ATH11K_QMI_EVENT_FW_INIT_DONE:
+			if (ab->pipa_pm && READ_ONCE(ab->is_reset)) {
+				if (READ_ONCE(ab->pipa_server_ready)) {
+					clear_bit(ATH11K_FLAG_QMI_FAIL, &ab->dev_flags);
+					complete(&ab->pipa_fw_init);
+				}
+				break;
+			}
 			clear_bit(ATH11K_FLAG_QMI_FAIL, &ab->dev_flags);
 			if (test_bit(ATH11K_FLAG_REGISTERED, &ab->dev_flags)) {
 				if (ab->is_reset)

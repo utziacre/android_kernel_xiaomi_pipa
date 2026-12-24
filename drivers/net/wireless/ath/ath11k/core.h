@@ -65,6 +65,7 @@ extern bool ath11k_ftm_mode;
 
 #define ATH11K_MON_TIMER_INTERVAL  10
 #define ATH11K_RESET_TIMEOUT_HZ (20 * HZ)
+#define ATH11K_PIPA_FW_ATTEMPTS 2
 #define ATH11K_RESET_MAX_FAIL_COUNT_FIRST 3
 #define ATH11K_RESET_MAX_FAIL_COUNT_FINAL 5
 #define ATH11K_RESET_FAIL_TIMEOUT_HZ (20 * HZ)
@@ -972,6 +973,8 @@ struct ath11k_base {
 	int pipa_wake_reason;
 	u32 pipa_ce2, pipa_ce3;
 	atomic_t pipa_rddm_count;
+	struct completion pipa_fw_init;
+	bool pipa_server_ready;
 	bool pipa_offline;
 	int pipa_reclaim_error;
 	/* Protects data like peers */
@@ -1302,6 +1305,7 @@ bool ath11k_pipa_pm_enter(struct ath11k_base *ab);
 void ath11k_pipa_pm_leave(struct ath11k_base *ab);
 void ath11k_pipa_queue_reset(struct ath11k_base *ab);
 int ath11k_core_resume_early(struct ath11k_base *ab);
+int ath11k_core_resume_wow(struct ath11k_base *ab);
 int ath11k_core_resume(struct ath11k_base *ab);
 int ath11k_core_suspend(struct ath11k_base *ab);
 int ath11k_core_suspend_late(struct ath11k_base *ab);

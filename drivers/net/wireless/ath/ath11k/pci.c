@@ -882,6 +882,18 @@ static int ath11k_pci_hif_resume(struct ath11k_base *ab)
 	return ath11k_mhi_resume(ar_pci);
 }
 
+static void ath11k_pci_hif_resume_complete(struct ath11k_base *ab)
+{
+	struct ath11k_pci *ab_pci = ath11k_pci_priv(ab);
+
+	if (!ab->pipa_pm || !ab->pipa_fast)
+		return;
+
+	lockdep_assert_held(&ab->pipa_pm_lock);
+	pipa_mhi_fast_resume_put(ab_pci->mhi_ctrl);
+	pipa_pcie_release_l0(&ab_pci->pipa_resume_guard);
+}
+
 static void ath11k_pci_hif_ce_irq_enable(struct ath11k_base *ab)
 {
 	ath11k_pcic_ce_irqs_enable(ab);
@@ -933,6 +945,7 @@ static const struct ath11k_hif_ops ath11k_pci_hif_ops = {
 	.power_up = ath11k_pci_power_up,
 	.suspend = ath11k_pci_hif_suspend,
 	.resume = ath11k_pci_hif_resume,
+	.resume_complete = ath11k_pci_hif_resume_complete,
 	.irq_enable = ath11k_pcic_ext_irq_enable,
 	.irq_disable = ath11k_pcic_ext_irq_disable,
 	.get_msi_address =  ath11k_pcic_get_msi_address,
@@ -1206,6 +1219,11 @@ static void ath11k_pci_remove(struct pci_dev *pdev)
 
 	ath11k_pci_set_irq_affinity_hint(ab_pci, NULL);
 
+	set_bit(ATH11K_FLAG_UNREGISTERING, &ab->dev_flags);
+	cancel_work_sync(&ab->reset_work);
+	cancel_work_sync(&ab->restart_work);
+	cancel_work_sync(&ab->dump_work);
+
 	if (test_bit(ATH11K_FLAG_QMI_FAIL, &ab->dev_flags)) {
 		ath11k_pci_power_down(ab, false);
 		ath11k_debugfs_soc_destroy(ab);
@@ -1214,10 +1232,6 @@ static void ath11k_pci_remove(struct pci_dev *pdev)
 		goto qmi_fail;
 	}
 
-	set_bit(ATH11K_FLAG_UNREGISTERING, &ab->dev_flags);
-
-	cancel_work_sync(&ab->reset_work);
-	cancel_work_sync(&ab->dump_work);
 	ath11k_core_deinit(ab);
 
 qmi_fail:

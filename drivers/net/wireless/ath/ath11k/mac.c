@@ -6621,7 +6621,8 @@ static void ath11k_mac_wait_reconfigure(struct ath11k_base *ab)
 	ath11k_dbg(ab, ATH11K_DBG_MAC, "waiting reconfigure...\n");
 
 	wait_for_completion_timeout(&ab->reconfigure_complete,
-				    ab->pipa_pm ? ATH11K_RESET_TIMEOUT_HZ * 2 :
+				    ab->pipa_pm ? ATH11K_RESET_TIMEOUT_HZ *
+				    (ATH11K_PIPA_FW_ATTEMPTS + 1) :
 				    ATH11K_RECONFIGURE_TIMEOUT_HZ);
 }
 

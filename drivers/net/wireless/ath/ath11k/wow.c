@@ -904,26 +904,9 @@ int ath11k_wow_op_resume(struct ieee80211_hw *hw)
 
 	mutex_lock(&ar->conf_mutex);
 
-	ret = ath11k_hif_resume(ar->ab);
-	if (ret) {
-		ath11k_warn(ar->ab, "failed to resume hif: %d\n", ret);
+	ret = ath11k_core_resume_wow(ar->ab);
+	if (ret)
 		goto exit;
-	}
-
-	ath11k_hif_ce_irq_enable(ar->ab);
-	ath11k_hif_irq_enable(ar->ab);
-
-	ret = ath11k_dp_rx_pktlog_start(ar->ab);
-	if (ret) {
-		ath11k_warn(ar->ab, "failed to start rx pktlog from wow: %d\n", ret);
-		goto exit;
-	}
-
-	ret = ath11k_wow_wakeup(ar->ab);
-	if (ret) {
-		ath11k_warn(ar->ab, "failed to wakeup from wow: %d\n", ret);
-		goto exit;
-	}
 
 	ret = ath11k_wow_nlo_cleanup(ar);
 	if (ret) {

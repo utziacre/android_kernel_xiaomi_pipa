@@ -9,6 +9,7 @@
 #include <linux/dma-direction.h>
 #include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
+#include <linux/iopoll.h>
 #include <linux/list.h>
 #include <linux/mhi.h>
 #include <linux/module.h>
@@ -905,10 +906,18 @@ out:
 	return ret;
 }
 
-int pipa_mhi_fast_resume(struct mhi_controller *ctrl)
+void pipa_mhi_fast_resume_put(struct mhi_controller *ctrl)
+{
+	read_lock_bh(&ctrl->pm_lock);
+	ctrl->wake_put(ctrl, false);
+	read_unlock_bh(&ctrl->pm_lock);
+}
+
+int pipa_mhi_fast_resume_get(struct mhi_controller *ctrl)
 {
 	struct mhi_event *ev = ctrl->mhi_event;
-	int i, ret = -EIO;
+	enum mhi_state state;
+	int index, ret = -EIO;
 
 	lockdep_assert_held(&ctrl->pm_mutex);
 	tasklet_disable(&ev->task);
@@ -918,8 +927,6 @@ int pipa_mhi_fast_resume(struct mhi_controller *ctrl)
 
 	if (ctrl->dev_state == MHI_STATE_M2) {
 		ctrl->pm_state = MHI_PM_M2;
-		ctrl->wake_get(ctrl, true);
-		ctrl->wake_put(ctrl, true);
 		ret = 0;
 	} else if (ctrl->dev_state == MHI_STATE_M0) {
 		ctrl->pm_state = MHI_PM_M0;
@@ -934,11 +941,41 @@ done:
 	if (ret)
 		return ret;
 
+	read_lock_bh(&ctrl->pm_lock);
+	if (MHI_PM_IN_ERROR_STATE(ctrl->pm_state)) {
+		read_unlock_bh(&ctrl->pm_lock);
+		return -EIO;
+	}
+	ctrl->wake_get(ctrl, true);
+	read_unlock_bh(&ctrl->pm_lock);
+
 	/* MSI may have arrived while the host was not receiving events. */
-	for (i = 0; i < ctrl->total_ev_rings; i++, ev++)
+	for (index = 0; index < ctrl->total_ev_rings; index++, ev++)
 		if (!ev->offload_ev && !ev->cl_manage)
 			mhi_irq_handler(0, ev);
-	return 0;
+
+	if (!wait_event_timeout(ctrl->state_event,
+				READ_ONCE(ctrl->pm_state) == MHI_PM_M0 ||
+				MHI_PM_IN_ERROR_STATE(READ_ONCE(ctrl->pm_state)), HZ)) {
+		ret = -ETIMEDOUT;
+	} else if (MHI_PM_IN_ERROR_STATE(READ_ONCE(ctrl->pm_state))) {
+		ret = -EIO;
+	} else {
+		ret = read_poll_timeout(mhi_get_mhi_state, state,
+					(state == MHI_STATE_M0 &&
+					 READ_ONCE(ctrl->pm_state) == MHI_PM_M0) ||
+					state == MHI_STATE_SYS_ERR ||
+					MHI_PM_IN_ERROR_STATE(READ_ONCE(ctrl->pm_state)),
+					100, 100000, false, ctrl);
+		if (!ret && (state != MHI_STATE_M0 || READ_ONCE(ctrl->pm_state) != MHI_PM_M0))
+			ret = -EIO;
+	}
+	if (ret) {
+		dev_err(ctrl->cntrl_dev, "pipa: M0 wake failed: %d pm=%#x dev=%u\n",
+			ret, READ_ONCE(ctrl->pm_state), READ_ONCE(ctrl->dev_state));
+		pipa_mhi_fast_resume_put(ctrl);
+	}
+	return ret;
 }
 #endif
 

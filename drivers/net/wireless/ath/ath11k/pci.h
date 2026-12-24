@@ -7,6 +7,7 @@
 #define _ATH11K_PCI_H
 
 #include <linux/mhi.h>
+#include <soc/qcom/pipa-pcie.h>
 
 #include "core.h"
 
@@ -63,6 +64,7 @@ struct ath11k_pci {
 	u16 dev_id;
 	char amss_path[100];
 	struct mhi_controller *mhi_ctrl;
+	struct pipa_l0_guard pipa_resume_guard;
 	const struct ath11k_msi_config *msi_config;
 	enum mhi_callback mhi_pre_cb;
 	u32 register_window;

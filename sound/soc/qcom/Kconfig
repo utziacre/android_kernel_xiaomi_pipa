@@ -8,6 +8,16 @@ menuconfig SND_SOC_QCOM
 
 if SND_SOC_QCOM
 
+config SND_SOC_PIPA
+	tristate "Xiaomi Pad 6 QDSP6 audio"
+	depends on QCOM_APR && I2C
+	select SND_SOC_QDSP6
+	select SND_SOC_QCOM_COMMON
+	select SND_SOC_QCOM_SDW if SOUNDWIRE
+	select SND_SOC_AW88261
+	help
+	  Tertiary TDM playback and capture for Xiaomi Pad 6 (pipa).
+
 config SND_SOC_LPASS_CPU
 	tristate
 	select REGMAP_MMIO

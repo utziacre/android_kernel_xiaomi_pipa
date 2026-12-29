@@ -472,4 +472,12 @@ config BT_INTEL_PCIE
 
 	  Say Y here to compiler support for Intel Bluetooth PCIe device into
 	  the kernel or say M to compile it as module (btintel_pcie)
+
+config PIPA_BT_POWER
+	bool "Qualcomm Bluetooth power control (/dev/btpower) driver"
+	depends on OF && RFKILL
+	help
+	  Qualcomm Bluetooth power switch driver exposing /dev/btpower and
+	  rfkill control for QCA6390 Bluetooth chipsets used by Android QTI
+	  Bluetooth HALs.
 endmenu

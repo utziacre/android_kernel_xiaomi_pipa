@@ -6,6 +6,11 @@
 #ifndef __LINUX_BLUETOOTH_POWER_H
 #define __LINUX_BLUETOOTH_POWER_H
 
+struct gpio_desc;
+struct device;
+struct regulator;
+struct clk;
+
 /*
  * voltage regulator information required for configuring the
  * bluetooth chipset
@@ -19,7 +24,7 @@ struct bt_power_vreg_data {
 	unsigned int low_vol_level;
 	unsigned int high_vol_level;
 	/* current level to be set */
-	unsigned int load_uA;
+	int load_uA;
 	/*
 	 * is set voltage supported for this regulator?
 	 * false => set voltage is not supported
@@ -49,13 +54,13 @@ struct bt_power_clk_data {
  */
 struct bluetooth_power_platform_data {
 	/* Bluetooth reset gpio */
-	int bt_gpio_sys_rst;
+	struct gpio_desc *bt_gpio_sys_rst;
 	/* Bluetooth sw_ctrl gpio */
-	int bt_gpio_sw_ctrl;
+	struct gpio_desc *bt_gpio_sw_ctrl;
 	/* Wlan reset gpio */
-	int wl_gpio_sys_rst;
+	struct gpio_desc *wl_gpio_sys_rst;
 	/* Bluetooth debug gpio */
-	int bt_gpio_debug;
+	struct gpio_desc *bt_gpio_debug;
 	struct device *slim_dev;
 	/* VDDIO voltage regulator */
 	struct bt_power_vreg_data *bt_vdd_io;
@@ -102,5 +107,11 @@ int get_chipset_version(void);
 
 /* total number of power src */
 #define BT_POWER_SRC_SIZE           28
+
+#define QCA_HSP_SOC_ID_0100         0x400C0100
+#define QCA_HSP_SOC_ID_0110         0x400C0110
+#define QCA_HSP_SOC_ID_0200         0x400C0200
+#define QCA_HSP_SOC_ID_0210         0x400C0210
+#define QCA_HSP_SOC_ID_1211         0x400C1211
 
 #endif /* __LINUX_BLUETOOTH_POWER_H */

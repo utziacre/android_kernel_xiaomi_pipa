@@ -14,8 +14,9 @@
 #include <linux/kernel.h>
 #include <linux/platform_device.h>
 #include <linux/rfkill.h>
-#include <linux/gpio.h>
-#include <linux/of_gpio.h>
+#include <linux/gpio/consumer.h>
+#include <linux/of.h>
+#include <linux/limits.h>
 #include <linux/delay.h>
 #include <linux/bluetooth-power.h>
 #include <linux/slab.h>
@@ -132,14 +133,15 @@ static int bt_vreg_enable(struct bt_power_vreg_data *vreg)
 			}
 		}
 
-		if (vreg->load_uA >= 0) {
+		if (vreg->load_uA > 0) {
 			rc = regulator_set_load(vreg->reg,
 					vreg->load_uA);
-			if (rc < 0) {
+			if (rc < 0 && rc != -EOPNOTSUPP) {
 				BT_PWR_ERR("vreg_set_mode(%s) failed rc=%d\n",
 						vreg->name, rc);
 				goto out;
 			}
+			rc = 0;
 		}
 
 		rc = regulator_enable(vreg->reg);
@@ -165,22 +167,22 @@ static int bt_vreg_unvote(struct bt_power_vreg_data *vreg)
 
 	if (vreg->is_enabled) {
 		if (vreg->set_voltage_sup) {
-			/* Set the min voltage to 0 */
-			rc = regulator_set_voltage(vreg->reg, 0,
-					vreg->high_vol_level);
+			/* Release consumer voltage vote without capping rail */
+			rc = regulator_set_voltage(vreg->reg, 0, INT_MAX);
 			if (rc < 0) {
 				BT_PWR_ERR("vreg_set_vol(%s) failed rc=%d\n",
 						vreg->name, rc);
 				goto out;
 			}
 		}
-		if (vreg->load_uA >= 0) {
+		if (vreg->load_uA > 0) {
 			rc = regulator_set_load(vreg->reg, 0);
-			if (rc < 0) {
+			if (rc < 0 && rc != -EOPNOTSUPP) {
 				BT_PWR_ERR("vreg_set_mode(%s) failed rc=%d\n",
 						vreg->name, rc);
 				goto out;
 			}
+			rc = 0;
 		}
 	}
 
@@ -206,22 +208,22 @@ static int bt_vreg_disable(struct bt_power_vreg_data *vreg)
 		vreg->is_enabled = false;
 
 		if (vreg->set_voltage_sup) {
-			/* Set the min voltage to 0 */
-			rc = regulator_set_voltage(vreg->reg, 0,
-					vreg->high_vol_level);
+			/* Release consumer voltage vote without capping rail */
+			rc = regulator_set_voltage(vreg->reg, 0, INT_MAX);
 			if (rc < 0) {
 				BT_PWR_ERR("vreg_set_vol(%s) failed rc=%d\n",
 						vreg->name, rc);
 				goto out;
 			}
 		}
-		if (vreg->load_uA >= 0) {
+		if (vreg->load_uA > 0) {
 			rc = regulator_set_load(vreg->reg, 0);
-			if (rc < 0) {
+			if (rc < 0 && rc != -EOPNOTSUPP) {
 				BT_PWR_ERR("vreg_set_mode(%s) failed rc=%d\n",
 						vreg->name, rc);
 				goto out;
 			}
+			rc = 0;
 		}
 	}
 
@@ -291,60 +293,56 @@ static int bt_clk_disable(struct bt_power_clk_data *clk)
 static int bt_enable_bt_reset_gpios_safely(void)
 {
 	int rc = 0;
-	int bt_reset_gpio = bt_power_pdata->bt_gpio_sys_rst;
-	int wl_reset_gpio = bt_power_pdata->wl_gpio_sys_rst;
+	struct gpio_desc *bt_reset_gpio = bt_power_pdata->bt_gpio_sys_rst;
+	struct gpio_desc *wl_reset_gpio = bt_power_pdata->wl_gpio_sys_rst;
 
-	if (wl_reset_gpio >= 0) {
+	if (wl_reset_gpio) {
 		BT_PWR_INFO("%s: BTON:Turn Bt On", __func__);
-		BT_PWR_INFO("%s: wl-reset-gpio(%d) value(%d)",
-			__func__, wl_reset_gpio,
-				gpio_get_value(wl_reset_gpio));
+		BT_PWR_INFO("%s: wl-reset-gpio value(%d)",
+			__func__, gpiod_get_value_cansleep(wl_reset_gpio));
 	}
 
-	if ((wl_reset_gpio < 0) ||
-		((wl_reset_gpio >= 0) &&
-			gpio_get_value(wl_reset_gpio))) {
+	if (!wl_reset_gpio || gpiod_get_value_cansleep(wl_reset_gpio)) {
 		BT_PWR_INFO("%s: BTON: Asserting BT_EN",
 			__func__);
-		rc = gpio_direction_output(bt_reset_gpio, 1);
+		rc = gpiod_direction_output(bt_reset_gpio, 1);
 		if (rc) {
 			BT_PWR_ERR("%s: Unable to set direction",
 				__func__);
 			return rc;
 		}
 		bt_power_src_status[BT_RESET_GPIO] =
-			gpio_get_value(bt_reset_gpio);
+			gpiod_get_value_cansleep(bt_reset_gpio);
 	}
 
-	if ((wl_reset_gpio >= 0) &&
-		(gpio_get_value(wl_reset_gpio) == 0)) {
-		if (gpio_get_value(bt_reset_gpio)) {
+	if (wl_reset_gpio && (gpiod_get_value_cansleep(wl_reset_gpio) == 0)) {
+		if (gpiod_get_value_cansleep(bt_reset_gpio)) {
 			BT_PWR_INFO("%s: Wlan Off and BT On too close",
 				__func__);
 			BT_PWR_INFO("%s: Reset BT_EN", __func__);
 			BT_PWR_INFO("%s: Enable it after delay",
 				__func__);
-			rc = gpio_direction_output(bt_reset_gpio, 0);
+			rc = gpiod_direction_output(bt_reset_gpio, 0);
 			if (rc) {
 				BT_PWR_ERR("%s:Unable to set direction",
 					__func__);
 				return rc;
 			}
 			bt_power_src_status[BT_RESET_GPIO] =
-				gpio_get_value(bt_reset_gpio);
+				gpiod_get_value_cansleep(bt_reset_gpio);
 		}
 		BT_PWR_INFO("%s: 100ms delay added", __func__);
 		BT_PWR_INFO("%s: for AON output to fully discharge",
 			__func__);
 		msleep(100);
-		rc = gpio_direction_output(bt_reset_gpio, 1);
+		rc = gpiod_direction_output(bt_reset_gpio, 1);
 		if (rc) {
 			BT_PWR_ERR("%s: Unable to set direction",
 				__func__);
 			return rc;
 		}
 		bt_power_src_status[BT_RESET_GPIO] =
-			gpio_get_value(bt_reset_gpio);
+			gpiod_get_value_cansleep(bt_reset_gpio);
 	}
 	return rc;
 }
@@ -352,35 +350,27 @@ static int bt_enable_bt_reset_gpios_safely(void)
 static int bt_configure_gpios(int on)
 {
 	int rc = 0;
-	int bt_reset_gpio = bt_power_pdata->bt_gpio_sys_rst;
-	int bt_sw_ctrl_gpio  =  bt_power_pdata->bt_gpio_sw_ctrl;
-	int bt_debug_gpio  =  bt_power_pdata->bt_gpio_debug;
+	struct gpio_desc *bt_reset_gpio = bt_power_pdata->bt_gpio_sys_rst;
+	struct gpio_desc *bt_sw_ctrl_gpio = bt_power_pdata->bt_gpio_sw_ctrl;
+	struct gpio_desc *bt_debug_gpio = bt_power_pdata->bt_gpio_debug;
 	int assertDebugGpio = 0;
 
 	if (on) {
-		rc = gpio_request(bt_reset_gpio, "bt_sys_rst_n");
-		if (rc) {
-			BT_PWR_ERR("unable to request gpio %d (%d)\n",
-					bt_reset_gpio, rc);
-			return rc;
-		}
-		rc = gpio_direction_output(bt_reset_gpio, 0);
-
+		rc = gpiod_direction_output(bt_reset_gpio, 0);
 		if (rc) {
 			BT_PWR_ERR("Unable to set direction\n");
 			return rc;
 		}
 		bt_power_src_status[BT_RESET_GPIO] =
-			gpio_get_value(bt_reset_gpio);
+			gpiod_get_value_cansleep(bt_reset_gpio);
 		msleep(50);
-		BT_PWR_INFO("BTON:Turn Bt Off bt-reset-gpio(%d) value(%d)",
-				bt_reset_gpio, gpio_get_value(bt_reset_gpio));
-		if (bt_sw_ctrl_gpio >= 0) {
+		BT_PWR_INFO("BTON:Turn Bt Off bt-reset-gpio value(%d)",
+				gpiod_get_value_cansleep(bt_reset_gpio));
+		if (bt_sw_ctrl_gpio) {
 			BT_PWR_INFO("BTON:Turn Bt Off");
 			bt_power_src_status[BT_SW_CTRL_GPIO] =
-				gpio_get_value(bt_sw_ctrl_gpio);
-			BT_PWR_INFO("bt-sw-ctrl-gpio(%d) value(%d)",
-					bt_sw_ctrl_gpio,
+				gpiod_get_value_cansleep(bt_sw_ctrl_gpio);
+			BT_PWR_INFO("bt-sw-ctrl-gpio value(%d)",
 					bt_power_src_status[BT_SW_CTRL_GPIO]);
 		}
 
@@ -392,64 +382,53 @@ static int bt_configure_gpios(int on)
 		}
 
 		msleep(50);
-		/*  Check  if  SW_CTRL  is  asserted  */
-		if  (bt_sw_ctrl_gpio  >=  0)  {
-			rc  =  gpio_direction_input(bt_sw_ctrl_gpio);
-			if  (rc)  {
+		/* Check if SW_CTRL is asserted */
+		if (bt_sw_ctrl_gpio) {
+			rc = gpiod_direction_input(bt_sw_ctrl_gpio);
+			if (rc) {
 				BT_PWR_ERR("SWCTRL Dir Set Problem:%d\n", rc);
-			}  else  if  (!gpio_get_value(bt_sw_ctrl_gpio))  {
-				/*  Assert  debug  GPIO, if available  as
-				 * SW_CTRL  is  not  asserted
+			} else if (!gpiod_get_value_cansleep(bt_sw_ctrl_gpio)) {
+				/* Assert debug GPIO, if available as
+				 * SW_CTRL is not asserted
 				 */
-				if  (bt_debug_gpio  >=  0)
+				if (bt_debug_gpio)
 					assertDebugGpio = 1;
 			}
 		}
 		if (assertDebugGpio) {
-			rc  =  gpio_request(bt_debug_gpio, "bt_debug_n");
-			if  (rc)  {
-				BT_PWR_ERR("unable to request Debug Gpio\n");
-			}  else  {
-				rc = gpio_direction_output(bt_debug_gpio,  1);
-				if (rc)
-					BT_PWR_ERR("Prob: Set Debug-Gpio\n");
-			}
+			rc = gpiod_direction_output(bt_debug_gpio, 1);
+			if (rc)
+				BT_PWR_ERR("Prob: Set Debug-Gpio\n");
 		}
-		BT_PWR_INFO("BTON:Turn Bt On bt-reset-gpio(%d) value(%d)\n",
-				bt_reset_gpio, gpio_get_value(bt_reset_gpio));
-		if (bt_sw_ctrl_gpio >= 0) {
+		BT_PWR_INFO("BTON:Turn Bt On bt-reset-gpio value(%d)\n",
+				gpiod_get_value_cansleep(bt_reset_gpio));
+		if (bt_sw_ctrl_gpio) {
 			BT_PWR_INFO("BTON:Turn Bt On");
 			bt_power_src_status[BT_SW_CTRL_GPIO] =
-				gpio_get_value(bt_sw_ctrl_gpio);
-			BT_PWR_INFO("bt-sw-ctrl-gpio(%d) value(%d)",
-					bt_sw_ctrl_gpio,
+				gpiod_get_value_cansleep(bt_sw_ctrl_gpio);
+			BT_PWR_INFO("bt-sw-ctrl-gpio value(%d)",
 					bt_power_src_status[BT_SW_CTRL_GPIO]);
 		}
 	} else {
-		gpio_set_value(bt_reset_gpio, 0);
-		if  (bt_debug_gpio  >=  0)
-			gpio_set_value(bt_debug_gpio,  0);
+		gpiod_set_value_cansleep(bt_reset_gpio, 0);
+		if (bt_debug_gpio)
+			gpiod_set_value_cansleep(bt_debug_gpio, 0);
 		msleep(100);
-		BT_PWR_INFO("BT-OFF:bt-reset-gpio(%d) value(%d)\n",
-				bt_reset_gpio, gpio_get_value(bt_reset_gpio));
+		BT_PWR_INFO("BT-OFF:bt-reset-gpio value(%d)\n",
+				gpiod_get_value_cansleep(bt_reset_gpio));
 
-		if (bt_sw_ctrl_gpio >= 0) {
-			BT_PWR_INFO("BT-OFF:bt-sw-ctrl-gpio(%d) value(%d)",
-					bt_sw_ctrl_gpio,
-					gpio_get_value(bt_sw_ctrl_gpio));
+		if (bt_sw_ctrl_gpio) {
+			BT_PWR_INFO("BT-OFF:bt-sw-ctrl-gpio value(%d)",
+					gpiod_get_value_cansleep(bt_sw_ctrl_gpio));
 		}
 	}
 
-	BT_PWR_INFO("bt_gpio= %d on: %d is successful", bt_reset_gpio, on);
+	BT_PWR_INFO("bt_gpio on: %d is successful", on);
 	return rc;
 }
 
 static void bt_free_gpios(void)
 {
-	if (bt_power_pdata->bt_gpio_sys_rst > 0)
-		gpio_free(bt_power_pdata->bt_gpio_sys_rst);
-	if  (bt_power_pdata->bt_gpio_debug  >  0)
-		gpio_free(bt_power_pdata->bt_gpio_debug);
 }
 
 static int bluetooth_power(int on)
@@ -599,7 +578,7 @@ static int bluetooth_power(int on)
 				goto clk_fail;
 			}
 		}
-		if (bt_power_pdata->bt_gpio_sys_rst > 0) {
+		if (bt_power_pdata->bt_gpio_sys_rst) {
 			bt_power_src_status[BT_RESET_GPIO] =
 				DEFAULT_INVALID_VALUE;
 			bt_power_src_status[BT_SW_CTRL_GPIO] =
@@ -612,7 +591,7 @@ static int bluetooth_power(int on)
 		}
 	} else if (on == 0) {
 		// Power Off
-		if (bt_power_pdata->bt_gpio_sys_rst > 0)
+		if (bt_power_pdata->bt_gpio_sys_rst)
 			bt_configure_gpios(on);
 gpio_fail:
 		//Free Gpios
@@ -774,12 +753,16 @@ static int bt_dt_parse_vreg_info(struct device *dev,
 	char prop_name[MAX_PROP_SIZE];
 	struct bt_power_vreg_data *vreg;
 	struct device_node *np = dev->of_node;
+	struct device_node *supply_np;
+	u32 load_uA;
 
 	BT_PWR_DBG("vreg dev tree parse for %s", vreg_name);
 
 	*vreg_data = NULL;
 	snprintf(prop_name, MAX_PROP_SIZE, "%s-supply", vreg_name);
-	if (of_parse_phandle(np, prop_name, 0)) {
+	supply_np = of_parse_phandle(np, prop_name, 0);
+	if (supply_np) {
+		of_node_put(supply_np);
 		vreg = devm_kzalloc(dev, sizeof(*vreg), GFP_KERNEL);
 		if (!vreg) {
 			BT_PWR_ERR("No memory for vreg: %s", vreg_name);
@@ -804,11 +787,13 @@ static int bt_dt_parse_vreg_info(struct device *dev,
 		/* Parse current-level from each node */
 		snprintf(prop_name, MAX_PROP_SIZE,
 				"%s-current-level", vreg_name);
-		ret = of_property_read_u32(np, prop_name, &vreg->load_uA);
+		ret = of_property_read_u32(np, prop_name, &load_uA);
 		if (ret < 0) {
 			BT_PWR_DBG("%s property is not valid\n", prop_name);
 			vreg->load_uA = -1;
 			ret = 0;
+		} else {
+			vreg->load_uA = load_uA;
 		}
 
 		*vreg_data = vreg;
@@ -829,20 +814,20 @@ static int bt_dt_parse_clk_info(struct device *dev,
 	int ret = 0;
 	struct bt_power_clk_data *clk = NULL;
 	struct device_node *np = dev->of_node;
+	struct device_node *clk_np;
 
 	BT_PWR_DBG("");
 
 	*clk_data = NULL;
-	if (of_parse_phandle(np, "clocks", 0)) {
+	clk_np = of_parse_phandle(np, "clocks", 0);
+	if (clk_np) {
+		of_node_put(clk_np);
 		clk = devm_kzalloc(dev, sizeof(*clk), GFP_KERNEL);
 		if (!clk) {
 			BT_PWR_ERR("No memory for clocks");
 			ret = -ENOMEM;
 			goto err;
 		}
-
-		/* Allocated 20 bytes size buffer for clock name string */
-		clk->name = devm_kzalloc(dev, 20, GFP_KERNEL);
 
 		/* Parse clock name from node */
 		ret = of_property_read_string_index(np, "clock-names", 0,
@@ -881,24 +866,44 @@ static int bt_power_populate_dt_pinfo(struct platform_device *pdev)
 
 	if (pdev->dev.of_node) {
 		bt_power_pdata->bt_gpio_sys_rst =
-			of_get_named_gpio(pdev->dev.of_node,
-						"qca,bt-reset-gpio", 0);
-		if (bt_power_pdata->bt_gpio_sys_rst < 0)
+			devm_gpiod_get_optional(&pdev->dev,
+						"qca,bt-reset", GPIOD_OUT_LOW);
+		if (IS_ERR(bt_power_pdata->bt_gpio_sys_rst)) {
+			rc = PTR_ERR(bt_power_pdata->bt_gpio_sys_rst);
+			bt_power_pdata->bt_gpio_sys_rst = NULL;
+			goto err;
+		}
+		if (!bt_power_pdata->bt_gpio_sys_rst)
 			BT_PWR_INFO("bt-reset-gpio not provided in devicetree");
 
 		bt_power_pdata->wl_gpio_sys_rst =
-			of_get_named_gpio(pdev->dev.of_node,
-						"qca,wl-reset-gpio", 0);
-		if (bt_power_pdata->wl_gpio_sys_rst < 0)
+			devm_gpiod_get_optional(&pdev->dev,
+						"qca,wl-reset", GPIOD_ASIS);
+		if (IS_ERR(bt_power_pdata->wl_gpio_sys_rst)) {
+			rc = PTR_ERR(bt_power_pdata->wl_gpio_sys_rst);
+			bt_power_pdata->wl_gpio_sys_rst = NULL;
+			goto err;
+		}
+		if (!bt_power_pdata->wl_gpio_sys_rst)
 			BT_PWR_INFO("wl-reset-gpio not provided in devicetree");
 
-		bt_power_pdata->bt_gpio_sw_ctrl  =
-			of_get_named_gpio(pdev->dev.of_node,
-						"qca,bt-sw-ctrl-gpio",  0);
+		bt_power_pdata->bt_gpio_sw_ctrl =
+			devm_gpiod_get_optional(&pdev->dev,
+						"qca,bt-sw-ctrl", GPIOD_IN);
+		if (IS_ERR(bt_power_pdata->bt_gpio_sw_ctrl)) {
+			rc = PTR_ERR(bt_power_pdata->bt_gpio_sw_ctrl);
+			bt_power_pdata->bt_gpio_sw_ctrl = NULL;
+			goto err;
+		}
 
-		bt_power_pdata->bt_gpio_debug  =
-			of_get_named_gpio(pdev->dev.of_node,
-						"qca,bt-debug-gpio",  0);
+		bt_power_pdata->bt_gpio_debug =
+			devm_gpiod_get_optional(&pdev->dev,
+						"qca,bt-debug", GPIOD_OUT_LOW);
+		if (IS_ERR(bt_power_pdata->bt_gpio_debug)) {
+			rc = PTR_ERR(bt_power_pdata->bt_gpio_debug);
+			bt_power_pdata->bt_gpio_debug = NULL;
+			goto err;
+		}
 
 		rc = bt_dt_parse_vreg_info(&pdev->dev,
 					&bt_power_pdata->bt_vdd_core,
@@ -1026,30 +1031,35 @@ static int bt_power_probe(struct platform_device *pdev)
 		goto free_pdata;
 	}
 
-	if (bluetooth_power_rfkill_probe(pdev) < 0)
-		goto free_pdata;
-
 	btpdev = pdev;
+
+	ret = bluetooth_power_rfkill_probe(pdev);
+	if (ret < 0) {
+		btpdev = NULL;
+		goto free_pdata;
+	}
 
 	return 0;
 
 free_pdata:
 	kfree(bt_power_pdata);
+	bt_power_pdata = NULL;
 	return ret;
 }
 
-static int bt_power_remove(struct platform_device *pdev)
+static void bt_power_remove(struct platform_device *pdev)
 {
 	dev_dbg(&pdev->dev, "%s\n", __func__);
 
 	bluetooth_power_rfkill_remove(pdev);
 
-	if (bt_power_pdata->bt_chip_pwd->reg)
+	if (bt_power_pdata && bt_power_pdata->bt_chip_pwd &&
+	    bt_power_pdata->bt_chip_pwd->reg)
 		regulator_put(bt_power_pdata->bt_chip_pwd->reg);
 
 	kfree(bt_power_pdata);
-
-	return 0;
+	bt_power_pdata = NULL;
+	btpdev = NULL;
 }
 
 int bt_register_slimdev(struct device *dev)
@@ -1081,15 +1091,16 @@ int bt_disable_asd(void)
 	return rc;
 }
 
-static void  set_pwr_srcs_status(int ldo_index,
+static void set_pwr_srcs_status(int ldo_index,
 				struct bt_power_vreg_data *handle)
 {
 	if (handle) {
 		bt_power_src_status[ldo_index] = DEFAULT_INVALID_VALUE;
-		if (handle->is_enabled && regulator_is_enabled(handle->reg)) {
+		if (handle->is_enabled && handle->reg &&
+		    regulator_is_enabled(handle->reg)) {
 			bt_power_src_status[ldo_index] =
 				(int)regulator_get_voltage(handle->reg);
-			BT_PWR_ERR("%s(%d) value(%d)", handle->name,
+			BT_PWR_ERR("%s(%p) value(%d)", handle->name,
 				handle, bt_power_src_status[ldo_index]);
 		} else {
 			BT_PWR_ERR("%s: %s is_enabled %d", __func__,
@@ -1098,14 +1109,14 @@ static void  set_pwr_srcs_status(int ldo_index,
 	}
 }
 
-static void  set_gpios_srcs_status(char *gpio_name,
-				int gpio_index, int handle)
+static void set_gpios_srcs_status(const char *gpio_name,
+				int gpio_index, struct gpio_desc *handle)
 {
-	if (handle >= 0) {
+	if (handle) {
 		bt_power_src_status[gpio_index] = DEFAULT_INVALID_VALUE;
-		bt_power_src_status[gpio_index] = gpio_get_value(handle);
-		BT_PWR_ERR("%s(%d) value(%d)", gpio_name,
-				handle, bt_power_src_status[gpio_index]);
+		bt_power_src_status[gpio_index] = gpiod_get_value_cansleep(handle);
+		BT_PWR_ERR("%s value(%d)", gpio_name,
+				bt_power_src_status[gpio_index]);
 	} else {
 		BT_PWR_ERR("%s: %s not configured",
 			__func__, gpio_name);
@@ -1116,6 +1127,9 @@ static long bt_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	int ret = 0, pwr_cntrl = 0;
 	int chipset_version = 0;
+
+	if (!bt_power_pdata || !btpdev)
+		return -ENODEV;
 
 	switch (cmd) {
 	case BT_CMD_SLIM_TEST:
@@ -1161,23 +1175,22 @@ static long bt_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		break;
 	case BT_CMD_CHECK_SW_CTRL:
 		BT_PWR_INFO("BT_CMD_CHECK_SW_CTRL");
-		/*  Check  if  SW_CTRL  is  asserted  */
-		if  (bt_power_pdata->bt_gpio_sw_ctrl > 0)  {
+		/* Check if SW_CTRL is asserted */
+		if (bt_power_pdata->bt_gpio_sw_ctrl) {
 			bt_power_src_status[BT_SW_CTRL_GPIO] =
 				DEFAULT_INVALID_VALUE;
-			ret  =  gpio_direction_input(
+			ret = gpiod_direction_input(
 				bt_power_pdata->bt_gpio_sw_ctrl);
-			if  (ret)  {
-				BT_PWR_ERR("%s:gpio_direction_input api",
+			if (ret) {
+				BT_PWR_ERR("%s:gpiod_direction_input api",
 					__func__);
 				BT_PWR_ERR("%s:failed for SW_CTRL:%d",
 					__func__, ret);
 			} else {
 				bt_power_src_status[BT_SW_CTRL_GPIO] =
-					gpio_get_value(
+					gpiod_get_value_cansleep(
 					bt_power_pdata->bt_gpio_sw_ctrl);
-				BT_PWR_INFO("bt-sw-ctrl-gpio(%d) value(%d)",
-					bt_power_pdata->bt_gpio_sw_ctrl,
+				BT_PWR_INFO("bt-sw-ctrl-gpio value(%d)",
 					bt_power_src_status[BT_SW_CTRL_GPIO]);
 			}
 		} else {
@@ -1240,40 +1253,54 @@ static const struct file_operations bt_dev_fops = {
 static int __init bluetooth_power_init(void)
 {
 	int ret;
+	struct device *dev;
 
 	ret = platform_driver_register(&bt_power_driver);
+	if (ret < 0)
+		return ret;
 
 	bt_major = register_chrdev(0, "bt", &bt_dev_fops);
 	if (bt_major < 0) {
+		ret = bt_major;
 		BT_PWR_ERR("failed to allocate char dev\n");
-		goto chrdev_unreg;
+		goto pdrv_unreg;
 	}
 
-	bt_class = class_create(THIS_MODULE, "bt-dev");
+	bt_class = class_create("bt-dev");
 	if (IS_ERR(bt_class)) {
-		BT_PWR_ERR("coudn't create class");
+		ret = PTR_ERR(bt_class);
+		BT_PWR_ERR("couldn't create class\n");
 		goto chrdev_unreg;
 	}
 
-
-	if (device_create(bt_class, NULL, MKDEV(bt_major, 0),
-		NULL, "btpower") == NULL) {
-		BT_PWR_ERR("failed to allocate char dev\n");
-		goto chrdev_unreg;
+	dev = device_create(bt_class, NULL, MKDEV(bt_major, 0),
+			    NULL, "btpower");
+	if (IS_ERR(dev)) {
+		ret = PTR_ERR(dev);
+		BT_PWR_ERR("failed to create btpower device\n");
+		goto class_unreg;
 	}
+
 	return 0;
 
+class_unreg:
+	class_destroy(bt_class);
 chrdev_unreg:
 	unregister_chrdev(bt_major, "bt");
-	class_destroy(bt_class);
+pdrv_unreg:
+	platform_driver_unregister(&bt_power_driver);
 	return ret;
 }
 
 static void __exit bluetooth_power_exit(void)
 {
+	device_destroy(bt_class, MKDEV(bt_major, 0));
+	class_destroy(bt_class);
+	unregister_chrdev(bt_major, "bt");
 	platform_driver_unregister(&bt_power_driver);
 }
 
+MODULE_DEVICE_TABLE(of, bt_power_match_table);
 MODULE_LICENSE("GPL v2");
 MODULE_DESCRIPTION("MSM Bluetooth power control driver");
 

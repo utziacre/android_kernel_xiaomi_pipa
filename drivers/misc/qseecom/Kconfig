@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config QSEECOM
+	bool "Qualcomm QSEECOM (/dev/qseecom) driver"
+	depends on QCOM_SCM && QTEE_SHM_BRIDGE && DMABUF_HEAPS_CMA
+	help
+	  Qualcomm Secure Execution Environment Communicator (QSEECOM)
+	  character device driver (/dev/qseecom) for Android TrustZone
+	  clients such as qseecomd, Keymaster, and Gatekeeper.

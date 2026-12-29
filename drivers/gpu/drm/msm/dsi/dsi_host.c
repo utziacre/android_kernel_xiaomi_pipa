@@ -566,6 +566,9 @@ error:
 
 void dsi_link_clk_disable_6g(struct msm_dsi_host *msm_host)
 {
+	/* Drop the performance state vote only when the host is powered off */
+	if (!msm_host->power_on)
+		dev_pm_opp_set_rate(&msm_host->pdev->dev, 0);
 	clk_disable_unprepare(msm_host->esc_clk);
 	clk_disable_unprepare(msm_host->pixel_clk);
 	clk_disable_unprepare(msm_host->byte_intf_clk);
@@ -1111,6 +1114,10 @@ static void dsi_timing_setup(struct msm_dsi_host *msm_host, bool is_bonded_dsi)
 		dsi_write(msm_host, REG_DSI_ACTIVE_VSYNC_VPOS,
 			DSI_ACTIVE_VSYNC_VPOS_START(vs_start) |
 			DSI_ACTIVE_VSYNC_VPOS_END(vs_end));
+		if (msm_host->cfg_hnd->major == MSM_DSI_VER_MAJOR_6G)
+			dsi_write(msm_host,
+				  0xbc - msm_host->cfg_hnd->cfg->io_offset,
+				  0x3fd08);
 	} else {		/* command mode */
 		if (msm_host->dsc)
 			dsi_update_dsc_timing(msm_host, true);
@@ -1450,7 +1457,8 @@ int dsi_dma_base_get_v2(struct msm_dsi_host *msm_host, uint64_t *dma_base)
 	return 0;
 }
 
-static int dsi_cmd_dma_tx(struct msm_dsi_host *msm_host, int len)
+static int dsi_cmd_dma_tx(struct msm_dsi_host *msm_host, int len,
+			  bool scheduled)
 {
 	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
 	int ret;
@@ -1465,7 +1473,8 @@ static int dsi_cmd_dma_tx(struct msm_dsi_host *msm_host, int len)
 
 	reinit_completion(&msm_host->dma_comp);
 
-	dsi_wait4video_eng_busy(msm_host);
+	if (!scheduled)
+		dsi_wait4video_eng_busy(msm_host);
 
 	triggered = msm_dsi_manager_cmd_xfer_trigger(
 						msm_host->id, dma_base, len);
@@ -1563,7 +1572,7 @@ static int dsi_cmds2buf_tx(struct msm_dsi_host *msm_host,
 		return -EINVAL;
 	}
 
-	ret = dsi_cmd_dma_tx(msm_host, len);
+	ret = dsi_cmd_dma_tx(msm_host, len, false);
 	if (ret < 0) {
 		pr_err("%s: cmd dma tx failed, type=0x%x, data0=0x%x, len=%d, ret=%d\n",
 			__func__, msg->type, (*(u8 *)(msg->tx_buf)), len, ret);
@@ -2192,7 +2201,8 @@ int msm_dsi_host_xfer_prepare(struct mipi_dsi_host *host,
 	 * mdp clock need to be enabled to receive dsi interrupt
 	 */
 	pm_runtime_get_sync(&msm_host->pdev->dev);
-	cfg_hnd->ops->link_clk_set_rate(msm_host);
+	if (!msm_host->power_on)
+		cfg_hnd->ops->link_clk_set_rate(msm_host);
 	cfg_hnd->ops->link_clk_enable(msm_host);
 
 	/* TODO: vote for bus bandwidth */
@@ -2234,6 +2244,107 @@ int msm_dsi_host_cmd_tx(struct mipi_dsi_host *host,
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 
 	return dsi_cmds2buf_tx(msm_host, msg);
+}
+
+int msm_dsi_host_pipa_scan_batch(struct mipi_dsi_host *host,
+				 struct mipi_dsi_host *peer,
+				 const u8 (*commands)[2], unsigned int count,
+				 bool hs)
+{
+	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+	struct msm_dsi_host *other = to_msm_dsi_host(peer);
+	const struct msm_dsi_cfg_handler *cfg = msm_host->cfg_hnd;
+	struct mipi_dsi_msg msg = {
+		.channel = 0,
+		.type = MIPI_DSI_DCS_LONG_WRITE,
+		.tx_len = 2,
+		.flags = hs ? 0 : MIPI_DSI_MSG_USE_LPM,
+	};
+	struct mipi_dsi_packet packet;
+	u8 descriptors[32] = { 0 }, *data;
+	u32 sched_saved[2], line = 0;
+	unsigned int desc_len;
+	bool scheduled = false;
+	int i, ret;
+
+	if (!count || count > 4)
+		return -EINVAL;
+	desc_len = count * 8;
+	if (!of_machine_is_compatible("xiaomi,pipa") ||
+	    cfg->major != MSM_DSI_VER_MAJOR_6G || msm_host->tx_size < desc_len)
+		return -EOPNOTSUPP;
+	for (i = 0; i < count; i++) {
+		u8 *p = descriptors + 8 * i;
+
+		msg.tx_buf = commands[i];
+		ret = mipi_dsi_create_packet(&packet, &msg);
+		if (ret)
+			return ret;
+		p[0] = packet.header[1];
+		p[1] = packet.header[2];
+		p[2] = packet.header[0];
+		p[3] = BIT(6) | (i == count - 1 ? BIT(7) : 0);
+		memcpy(p + 4, commands[i], 2);
+		p[6] = p[7] = 0xff;
+	}
+
+	mutex_lock(&msm_host->cmd_mutex);
+	mutex_lock(&other->cmd_mutex);
+	if (!msm_host->power_on || !msm_host->enabled ||
+	    !other->power_on || !other->enabled) {
+		ret = -ENODEV;
+		goto unlock;
+	}
+	data = cfg->ops->tx_buf_get(msm_host);
+	if (IS_ERR(data)) {
+		ret = PTR_ERR(data);
+		goto unlock;
+	}
+	memcpy(data, descriptors, desc_len);
+	if (cfg->ops->tx_buf_put)
+		cfg->ops->tx_buf_put(msm_host);
+	ret = msm_dsi_host_xfer_prepare(peer, &msg);
+	if (ret)
+		goto unlock;
+	ret = msm_dsi_host_xfer_prepare(host, &msg);
+	if (ret)
+		goto restore_peer;
+	if (msm_host->mode &&
+	    other->mode && msm_host->mode->vtotal == other->mode->vtotal &&
+	    cfg->minor >= MSM_DSI_6G_VER_MINOR_V2_2_1 &&
+	    other->cfg_hnd->minor >= MSM_DSI_6G_VER_MINOR_V2_2_1 &&
+	    (msm_host->mode_flags & MIPI_DSI_MODE_VIDEO) &&
+	    (other->mode_flags & MIPI_DSI_MODE_VIDEO)) {
+		line = msm_host->mode->vtotal - msm_host->mode->vsync_start +
+			msm_host->mode->vdisplay + 1;
+		if (line < msm_host->mode->vtotal && line <= 0xffff) {
+			sched_saved[0] = dsi_read(msm_host, 0x100 - cfg->cfg->io_offset);
+			sched_saved[1] = dsi_read(other,
+				0x100 - other->cfg_hnd->cfg->io_offset);
+			dsi_write(msm_host, 0x100 - cfg->cfg->io_offset,
+				(sched_saved[0] & ~GENMASK(15, 0)) | BIT(28) | line);
+			dsi_write(other, 0x100 - other->cfg_hnd->cfg->io_offset,
+				(sched_saved[1] & ~GENMASK(15, 0)) | BIT(28) | line);
+			scheduled = true;
+		}
+	}
+	wmb();
+	ret = dsi_cmd_dma_tx(msm_host, desc_len, scheduled);
+	if (scheduled) {
+		dsi_write(msm_host, 0x100 - cfg->cfg->io_offset, sched_saved[0]);
+		dsi_write(other, 0x100 - other->cfg_hnd->cfg->io_offset,
+			sched_saved[1]);
+		wmb();
+	}
+	if (ret >= 0)
+		ret = ret == desc_len ? 0 : -EIO;
+	msm_dsi_host_xfer_restore(host, &msg);
+restore_peer:
+	msm_dsi_host_xfer_restore(peer, &msg);
+unlock:
+	mutex_unlock(&other->cmd_mutex);
+	mutex_unlock(&msm_host->cmd_mutex);
+	return ret;
 }
 
 int msm_dsi_host_cmd_rx(struct mipi_dsi_host *host,
@@ -2576,6 +2687,8 @@ int msm_dsi_host_power_off(struct mipi_dsi_host *host)
 
 	pinctrl_pm_select_sleep_state(&msm_host->pdev->dev);
 
+	msm_host->power_on = false;
+
 	cfg_hnd->ops->link_clk_disable(msm_host);
 	pm_runtime_put(&msm_host->pdev->dev);
 
@@ -2585,8 +2698,6 @@ int msm_dsi_host_power_off(struct mipi_dsi_host *host)
 	msm_dsi_sfpb_config(msm_host, false);
 
 	DBG("-");
-
-	msm_host->power_on = false;
 
 unlock_ret:
 	mutex_unlock(&msm_host->dev_mutex);
@@ -2610,6 +2721,101 @@ int msm_dsi_host_set_display_mode(struct mipi_dsi_host *host,
 	}
 
 	return 0;
+}
+
+void msm_dsi_host_finish_refresh(struct mipi_dsi_host *host,
+				 struct mipi_dsi_host *peer)
+{
+	struct msm_dsi_host *h = to_msm_dsi_host(host);
+	struct msm_dsi_host *p = to_msm_dsi_host(peer);
+	unsigned long flags;
+
+	mutex_lock(&h->cmd_mutex);
+	mutex_lock(&p->cmd_mutex);
+	/* Keep the settling delay once, never between bonded hosts. */
+	usleep_range(2000, 2010);
+	local_irq_save(flags);
+	dsi_write(h, 0x1e8 - h->cfg_hnd->cfg->io_offset, 0);
+	dsi_write(p, 0x1e8 - p->cfg_hnd->cfg->io_offset, 0);
+	wmb();
+	/* Drain posted writes on both controllers before unlocking. */
+	dsi_read(h, 0x1e8 - h->cfg_hnd->cfg->io_offset);
+	dsi_read(p, 0x1e8 - p->cfg_hnd->cfg->io_offset);
+	local_irq_restore(flags);
+	mutex_unlock(&p->cmd_mutex);
+	mutex_unlock(&h->cmd_mutex);
+}
+
+int msm_dsi_host_refresh_timing_pair_lock(struct mipi_dsi_host *host,
+					  struct mipi_dsi_host *peer)
+{
+	struct msm_dsi_host *hosts[2] = {
+		to_msm_dsi_host(host), to_msm_dsi_host(peer),
+	};
+	int i;
+
+	if (host == peer || !of_machine_is_compatible("xiaomi,pipa"))
+		return -EINVAL;
+	mutex_lock(&hosts[0]->cmd_mutex);
+	mutex_lock(&hosts[1]->cmd_mutex);
+	for (i = 0; i < 2; i++) {
+		struct msm_dsi_host *h = hosts[i];
+
+		if (!h->power_on || !h->enabled || !h->mode ||
+		    h->cfg_hnd->major != MSM_DSI_VER_MAJOR_6G ||
+		    !(h->mode_flags & MIPI_DSI_MODE_VIDEO)) {
+			mutex_unlock(&hosts[1]->cmd_mutex);
+			mutex_unlock(&hosts[0]->cmd_mutex);
+			return -EINVAL;
+		}
+	}
+	return 0;
+}
+
+void msm_dsi_host_refresh_timing_pair_arm_locked(struct mipi_dsi_host *host,
+						 struct mipi_dsi_host *peer,
+						 const struct drm_display_mode *mode)
+{
+	struct msm_dsi_host *hosts[2] = {
+		to_msm_dsi_host(host), to_msm_dsi_host(peer),
+	};
+	u32 total;
+	int i;
+
+	total = DSI_TOTAL_H_TOTAL(mode->htotal / 2 - 600 - 1) |
+		DSI_TOTAL_V_TOTAL(mode->vtotal - 1);
+	for (i = 0; i < 2; i++)
+		drm_mode_copy(hosts[i]->mode, mode);
+	for (i = 0; i < 2; i++) {
+		struct msm_dsi_host *h = hosts[i];
+
+		dsi_write(h, 0x1e8 - h->cfg_hnd->cfg->io_offset, 1);
+	}
+	wmb();
+	for (i = 0; i < 2; i++)
+		dsi_write(hosts[i], REG_DSI_TOTAL, total);
+	wmb();
+	for (i = 0; i < 2; i++) {
+		struct msm_dsi_host *h = hosts[i];
+
+		dsi_write(h, 0x1e4 - h->cfg_hnd->cfg->io_offset, 1);
+	}
+	wmb();
+	for (i = 0; i < 2; i++) {
+		struct msm_dsi_host *h = hosts[i];
+
+		dsi_read(h, 0x1e4 - h->cfg_hnd->cfg->io_offset);
+	}
+}
+
+void msm_dsi_host_refresh_timing_pair_unlock(struct mipi_dsi_host *host,
+					     struct mipi_dsi_host *peer)
+{
+	struct msm_dsi_host *h = to_msm_dsi_host(host);
+	struct msm_dsi_host *p = to_msm_dsi_host(peer);
+
+	mutex_unlock(&p->cmd_mutex);
+	mutex_unlock(&h->cmd_mutex);
 }
 
 enum drm_mode_status msm_dsi_host_check_dsc(struct mipi_dsi_host *host,

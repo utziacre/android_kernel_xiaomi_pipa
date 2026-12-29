@@ -222,8 +222,9 @@ static u32 programmable_fetch_get_num_lines(
  *
  * @timing: Pointer to the intf timing information for the requested mode
  */
-static void programmable_fetch_config(struct dpu_encoder_phys *phys_enc,
-				      const struct dpu_hw_intf_timing_params *timing)
+static void programmable_fetch_config_locked(struct dpu_encoder_phys *phys_enc,
+					     const struct dpu_hw_intf_timing_params *timing,
+					     bool locked)
 {
 	struct dpu_hw_intf_prog_fetch f = { 0 };
 	u32 vfp_fetch_lines = 0;
@@ -249,13 +250,15 @@ static void programmable_fetch_config(struct dpu_encoder_phys *phys_enc,
 		"vfp_fetch_lines %u vfp_fetch_start_vsync_counter %u\n",
 		vfp_fetch_lines, vfp_fetch_start_vsync_counter);
 
-	spin_lock_irqsave(phys_enc->enc_spinlock, lock_flags);
+	if (!locked)
+		spin_lock_irqsave(phys_enc->enc_spinlock, lock_flags);
 	phys_enc->hw_intf->ops.setup_prg_fetch(phys_enc->hw_intf, &f);
-	spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
+	if (!locked)
+		spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
 }
 
-static void dpu_encoder_phys_vid_setup_timing_engine(
-		struct dpu_encoder_phys *phys_enc)
+static void dpu_encoder_phys_vid_setup_timing_engine_common(
+		struct dpu_encoder_phys *phys_enc, bool locked)
 {
 	struct drm_display_mode mode;
 	struct dpu_hw_intf_timing_params timing_params = { 0 };
@@ -313,7 +316,8 @@ static void dpu_encoder_phys_vid_setup_timing_engine(
 	if (intf_cfg.mode_3d && phys_enc->hw_pp->merge_3d)
 		intf_cfg.merge_3d = phys_enc->hw_pp->merge_3d->idx;
 
-	spin_lock_irqsave(phys_enc->enc_spinlock, lock_flags);
+	if (!locked)
+		spin_lock_irqsave(phys_enc->enc_spinlock, lock_flags);
 	phys_enc->hw_intf->ops.setup_timing_gen(phys_enc->hw_intf,
 			&timing_params, fmt);
 	phys_enc->hw_ctl->ops.setup_intf_cfg(phys_enc->hw_ctl, &intf_cfg);
@@ -327,9 +331,22 @@ static void dpu_encoder_phys_vid_setup_timing_engine(
 	if (phys_enc->hw_pp->merge_3d)
 		phys_enc->hw_pp->merge_3d->ops.setup_3d_mode(phys_enc->hw_pp->merge_3d, intf_cfg.mode_3d);
 
-	spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
+	if (!locked)
+		spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
 
-	programmable_fetch_config(phys_enc, &timing_params);
+	programmable_fetch_config_locked(phys_enc, &timing_params, locked);
+}
+
+static void dpu_encoder_phys_vid_setup_timing_engine(
+		struct dpu_encoder_phys *phys_enc)
+{
+	dpu_encoder_phys_vid_setup_timing_engine_common(phys_enc, false);
+}
+
+static void dpu_encoder_phys_vid_refresh_timing_locked(
+		struct dpu_encoder_phys *phys_enc)
+{
+	dpu_encoder_phys_vid_setup_timing_engine_common(phys_enc, true);
 }
 
 static void dpu_encoder_phys_vid_vblank_irq(void *arg)
@@ -741,6 +758,7 @@ static void dpu_encoder_phys_vid_init_ops(struct dpu_encoder_phys_ops *ops)
 	ops->is_master = dpu_encoder_phys_vid_is_master;
 	ops->atomic_mode_set = dpu_encoder_phys_vid_atomic_mode_set;
 	ops->enable = dpu_encoder_phys_vid_enable;
+	ops->refresh_timing = dpu_encoder_phys_vid_refresh_timing_locked;
 	ops->disable = dpu_encoder_phys_vid_disable;
 	ops->control_vblank_irq = dpu_encoder_phys_vid_control_vblank_irq;
 	ops->wait_for_commit_done = dpu_encoder_phys_vid_wait_for_commit_done;

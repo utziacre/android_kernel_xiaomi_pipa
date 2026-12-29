@@ -1119,6 +1119,8 @@ static int dsi_7nm_phy_enable(struct msm_dsi_phy *phy,
 			glbl_rescode_top_ctrl = 0x00;
 			glbl_rescode_bot_ctrl = 0x3c;
 		} else {
+			if (of_machine_is_compatible("xiaomi,pipa"))
+				vreg_ctrl_0 = 0x51;
 			glbl_rescode_top_ctrl = less_than_1500_mhz ? 0x3d :  0x00;
 			glbl_rescode_bot_ctrl = less_than_1500_mhz ? 0x39 :  0x3c;
 		}

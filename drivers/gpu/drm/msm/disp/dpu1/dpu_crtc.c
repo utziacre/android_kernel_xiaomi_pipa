@@ -30,6 +30,7 @@
 #include "dpu_crtc.h"
 #include "dpu_plane.h"
 #include "dpu_encoder.h"
+#include "dsi/dsi.h"
 #include "dpu_vbif.h"
 #include "dpu_core_perf.h"
 #include "dpu_trace.h"
@@ -42,7 +43,7 @@
 #define DPU_CRTC_FRAME_DONE_TIMEOUT_MS	60
 
 #define	CONVERT_S3_15(val) \
-	(((((u64)val) & ~BIT_ULL(63)) >> 17) & GENMASK_ULL(17, 0))
+	(drm_color_ctm_s31_32_to_qm_n(val, 3, 15) & GENMASK_ULL(17, 0))
 
 static struct dpu_kms *_dpu_crtc_get_kms(struct drm_crtc *crtc)
 {
@@ -803,15 +804,15 @@ static void _dpu_crtc_get_pcc_coeff(struct drm_crtc_state *state,
 		return;
 
 	cfg->r.r = CONVERT_S3_15(ctm->matrix[0]);
-	cfg->g.r = CONVERT_S3_15(ctm->matrix[1]);
-	cfg->b.r = CONVERT_S3_15(ctm->matrix[2]);
+	cfg->g.r = CONVERT_S3_15(ctm->matrix[3]);
+	cfg->b.r = CONVERT_S3_15(ctm->matrix[6]);
 
-	cfg->r.g = CONVERT_S3_15(ctm->matrix[3]);
+	cfg->r.g = CONVERT_S3_15(ctm->matrix[1]);
 	cfg->g.g = CONVERT_S3_15(ctm->matrix[4]);
-	cfg->b.g = CONVERT_S3_15(ctm->matrix[5]);
+	cfg->b.g = CONVERT_S3_15(ctm->matrix[7]);
 
-	cfg->r.b = CONVERT_S3_15(ctm->matrix[6]);
-	cfg->g.b = CONVERT_S3_15(ctm->matrix[7]);
+	cfg->r.b = CONVERT_S3_15(ctm->matrix[2]);
+	cfg->g.b = CONVERT_S3_15(ctm->matrix[5]);
 	cfg->b.b = CONVERT_S3_15(ctm->matrix[8]);
 }
 
@@ -1135,6 +1136,9 @@ void dpu_crtc_commit_kickoff(struct drm_crtc *crtc)
 	dpu_crtc->play_count++;
 
 	reinit_completion(&dpu_crtc->frame_done_comp);
+#if IS_ENABLED(CONFIG_DRM_MSM_DSI)
+	msm_dsi_manager_post_refresh_kickoff();
+#endif
 
 end:
 	DPU_ATRACE_END("crtc_commit");

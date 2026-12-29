@@ -60,6 +60,9 @@ struct msm_kms_funcs {
 	 */
 	void (*enable_commit)(struct msm_kms *kms);
 	void (*disable_commit)(struct msm_kms *kms);
+	bool (*try_refresh_commit)(struct msm_kms *kms, struct drm_atomic_commit *state);
+	void (*arm_refresh_commit)(struct msm_kms *kms, struct drm_atomic_commit *state);
+	void (*finish_refresh_commit)(struct msm_kms *kms);
 
 	/**
 	 * @check_mode_changed:

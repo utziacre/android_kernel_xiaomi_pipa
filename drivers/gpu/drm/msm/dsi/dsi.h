@@ -48,6 +48,21 @@ struct msm_dsi {
 };
 
 /* dsi manager */
+int msm_dsi_manager_pipa_pen_clear(void);
+int msm_dsi_manager_refresh_lock(void);
+void msm_dsi_manager_refresh_arm_locked(const struct drm_display_mode *mode);
+void msm_dsi_manager_refresh_unlock(void);
+void msm_dsi_manager_finish_refresh(void);
+void msm_dsi_manager_post_refresh_kickoff(void);
+void msm_dsi_host_finish_refresh(struct mipi_dsi_host *host,
+				 struct mipi_dsi_host *peer);
+int msm_dsi_host_refresh_timing_pair_lock(struct mipi_dsi_host *host,
+					  struct mipi_dsi_host *peer);
+void msm_dsi_host_refresh_timing_pair_arm_locked(struct mipi_dsi_host *host,
+						 struct mipi_dsi_host *peer,
+						 const struct drm_display_mode *mode);
+void msm_dsi_host_refresh_timing_pair_unlock(struct mipi_dsi_host *host,
+					     struct mipi_dsi_host *peer);
 int msm_dsi_manager_connector_init(struct msm_dsi *msm_dsi,
 				   struct drm_encoder *encoder);
 int msm_dsi_manager_cmd_xfer(int id, const struct mipi_dsi_msg *msg);
@@ -64,6 +79,10 @@ void msm_dsi_host_xfer_restore(struct mipi_dsi_host *host,
 					const struct mipi_dsi_msg *msg);
 int msm_dsi_host_cmd_tx(struct mipi_dsi_host *host,
 					const struct mipi_dsi_msg *msg);
+int msm_dsi_host_pipa_scan_batch(struct mipi_dsi_host *host,
+				 struct mipi_dsi_host *peer,
+				 const u8 (*commands)[2], unsigned int count,
+				 bool hs);
 int msm_dsi_host_cmd_rx(struct mipi_dsi_host *host,
 					const struct mipi_dsi_msg *msg);
 void msm_dsi_host_cmd_xfer_commit(struct mipi_dsi_host *host,

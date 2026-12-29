@@ -218,6 +218,7 @@ void msm_atomic_commit_tail(struct drm_atomic_commit *state)
 	struct drm_crtc *async_crtc = NULL;
 	unsigned crtc_mask = get_crtc_mask(state);
 	bool async = can_do_async(state, &async_crtc);
+	bool refresh_only = false;
 
 	trace_msm_atomic_commit_tail_start(async, crtc_mask);
 
@@ -244,9 +245,17 @@ void msm_atomic_commit_tail(struct drm_atomic_commit *state)
 	/*
 	 * Push atomic updates down to hardware:
 	 */
-	drm_atomic_helper_commit_modeset_disables(dev, state);
+	if (kms->funcs->try_refresh_commit)
+		refresh_only = kms->funcs->try_refresh_commit(kms, state);
+	if (!refresh_only)
+		drm_atomic_helper_commit_modeset_disables(dev, state);
+	else
+		drm_atomic_helper_update_legacy_modeset_state(dev, state);
 	drm_atomic_helper_commit_planes(dev, state, 0);
-	drm_atomic_helper_commit_modeset_enables(dev, state);
+	if (!refresh_only)
+		drm_atomic_helper_commit_modeset_enables(dev, state);
+	else
+		drm_atomic_helper_calc_timestamping_constants(state);
 
 	if (async) {
 		struct msm_pending_timer *timer =
@@ -289,6 +298,8 @@ void msm_atomic_commit_tail(struct drm_atomic_commit *state)
 	}
 
 fallback:
+	if (refresh_only && kms->funcs->arm_refresh_commit)
+		kms->funcs->arm_refresh_commit(kms, state);
 	/*
 	 * If there is any async flush pending on updated crtcs, fold
 	 * them into the current flush.
@@ -313,6 +324,8 @@ fallback:
 	vblank_put(kms, crtc_mask);
 
 	lock_crtcs(kms, crtc_mask);
+	if (refresh_only && kms->funcs->finish_refresh_commit)
+		kms->funcs->finish_refresh_commit(kms);
 	kms->funcs->complete_commit(kms, crtc_mask);
 	unlock_crtcs(kms, crtc_mask);
 	kms->funcs->disable_commit(kms);

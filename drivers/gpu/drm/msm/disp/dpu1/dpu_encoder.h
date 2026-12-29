@@ -98,4 +98,13 @@ void dpu_encoder_cleanup_wb_job(struct drm_encoder *drm_enc,
 bool dpu_encoder_is_valid_for_commit(struct drm_encoder *drm_enc);
 
 void dpu_encoder_start_frame_done_timer(struct drm_encoder *drm_enc);
+
+bool dpu_encoder_can_refresh(struct drm_encoder *encoder,
+			     struct drm_atomic_commit *state);
+int dpu_encoder_pipa_wait_active(struct drm_encoder *encoder,
+				 const struct drm_display_mode *old_mode);
+void dpu_encoder_stage_refresh(struct drm_encoder *encoder,
+			       struct drm_crtc_state *crtc_state,
+			       struct drm_connector_state *conn_state,
+			       const struct drm_display_mode *old_mode);
 #endif /* __DPU_ENCODER_H__ */

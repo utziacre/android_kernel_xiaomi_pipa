@@ -33,6 +33,7 @@
 #include "dpu_encoder_phys.h"
 #include "dpu_crtc.h"
 #include "dpu_trace.h"
+#include "dsi/dsi.h"
 #include "dpu_core_irq.h"
 #include "disp/msm_disp_snapshot.h"
 
@@ -215,6 +216,11 @@ struct dpu_encoder_virt {
 
 	/* DSC configuration */
 	struct drm_dsc_config *dsc;
+
+	/* Staged in-place DFPS state committed atomically at kickoff */
+	bool pipa_refresh_pending;
+	struct drm_display_mode pipa_refresh_old_mode;
+	struct drm_display_mode pipa_refresh_new_mode;
 };
 
 #define to_dpu_encoder_virt(x) container_of(x, struct dpu_encoder_virt, base)
@@ -1272,6 +1278,82 @@ static void dpu_encoder_virt_atomic_mode_set(struct drm_encoder *drm_enc,
 	}
 }
 
+bool dpu_encoder_can_refresh(struct drm_encoder *encoder,
+			     struct drm_atomic_commit *state)
+{
+	struct dpu_encoder_virt *enc = to_dpu_encoder_virt(encoder);
+	struct msm_drm_private *priv = encoder->dev->dev_private;
+	struct dpu_kms *kms = to_dpu_kms(priv->kms);
+	struct dpu_global_state *global = dpu_kms_get_existing_global_state(kms);
+	struct dpu_hw_blk *pp[MAX_CHANNELS_PER_ENC];
+	struct dpu_hw_blk *ctl[MAX_CHANNELS_PER_ENC];
+	int npp, nctl, i;
+
+	if (IS_ERR_OR_NULL(global) || !encoder->crtc || enc->disp_info.intf_type != INTF_DSI ||
+	    enc->num_phys_encs != 2)
+		return false;
+	npp = dpu_rm_get_assigned_resources(&kms->rm, global, encoder->crtc,
+		DPU_HW_BLK_PINGPONG, pp, ARRAY_SIZE(pp));
+	nctl = dpu_rm_get_assigned_resources(&kms->rm, global, encoder->crtc,
+		DPU_HW_BLK_CTL, ctl, ARRAY_SIZE(ctl));
+	if (npp != enc->num_phys_encs || !nctl)
+		return false;
+	for (i = 0; i < enc->num_phys_encs; i++) {
+		struct dpu_encoder_phys *phys = enc->phys_encs[i];
+		int ci = (nctl == 1) ? 0 : i;
+
+		if (ci >= nctl || !phys->ops.refresh_timing ||
+		    phys->enable_state != DPU_ENC_ENABLED ||
+		    phys->hw_pp != to_dpu_hw_pingpong(pp[i]) ||
+		    phys->hw_ctl != to_dpu_hw_ctl(ctl[ci]))
+			return false;
+	}
+	return true;
+}
+
+int dpu_encoder_pipa_wait_active(struct drm_encoder *encoder,
+				 const struct drm_display_mode *old_mode)
+{
+	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(encoder);
+	struct dpu_encoder_phys *phys = dpu_enc->cur_master;
+	u32 first, min_line, max_line;
+	int line, retry;
+
+	if (!phys || !phys->ops.get_line_count)
+		return -EOPNOTSUPP;
+	first = old_mode->vtotal - old_mode->vsync_start +
+		old_mode->vsync_end - old_mode->vsync_start;
+	/*
+	 * Enter within the first ~17% of active scan so DSI_TIMING_FLUSH,
+	 * INTF timing registers, and CTL_FLUSH always complete with >5 ms
+	 * margin before the upcoming VSYNC even at 144 Hz.
+	 */
+	min_line = first + 16;
+	max_line = first + 480;
+	for (retry = 0; retry < 200; retry++) {
+		line = phys->ops.get_line_count(phys);
+		if (line < 0)
+			return line;
+		if (line >= min_line && line <= max_line)
+			return 0;
+		usleep_range(150, 250);
+	}
+	return -ETIMEDOUT;
+}
+
+void dpu_encoder_stage_refresh(struct drm_encoder *encoder,
+			       struct drm_crtc_state *crtc_state,
+			       struct drm_connector_state *conn_state,
+			       const struct drm_display_mode *old_mode)
+{
+	struct dpu_encoder_virt *enc = to_dpu_encoder_virt(encoder);
+
+	dpu_encoder_virt_atomic_mode_set(encoder, crtc_state, conn_state);
+	enc->pipa_refresh_old_mode = *old_mode;
+	enc->pipa_refresh_new_mode = crtc_state->adjusted_mode;
+	enc->pipa_refresh_pending = true;
+}
+
 static void _dpu_encoder_virt_enable_helper(struct drm_encoder *drm_enc)
 {
 	struct dpu_encoder_virt *dpu_enc = NULL;
@@ -1780,16 +1862,12 @@ static void dpu_encoder_helper_hw_reset(struct dpu_encoder_phys *phys_enc)
  *	a time.
  * @dpu_enc: Pointer to virtual encoder structure
  */
-static void _dpu_encoder_kickoff_phys(struct dpu_encoder_virt *dpu_enc)
+static void _dpu_encoder_kickoff_phys_locked(struct dpu_encoder_virt *dpu_enc)
 {
 	struct dpu_hw_ctl *ctl;
 	uint32_t i, pending_flush;
-	unsigned long lock_flags;
 
 	pending_flush = 0x0;
-
-	/* update pending counts and trigger kickoff ctl flush atomically */
-	spin_lock_irqsave(&dpu_enc->enc_spinlock, lock_flags);
 
 	/* don't perform flush/start operations for slave encoders */
 	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
@@ -1824,8 +1902,58 @@ static void _dpu_encoder_kickoff_phys(struct dpu_encoder_virt *dpu_enc)
 	}
 
 	_dpu_encoder_trigger_start(dpu_enc->cur_master);
+}
 
+static void _dpu_encoder_kickoff_phys(struct dpu_encoder_virt *dpu_enc)
+{
+	unsigned long lock_flags;
+
+	/* update pending counts and trigger kickoff ctl flush atomically */
+	spin_lock_irqsave(&dpu_enc->enc_spinlock, lock_flags);
+	_dpu_encoder_kickoff_phys_locked(dpu_enc);
 	spin_unlock_irqrestore(&dpu_enc->enc_spinlock, lock_flags);
+}
+
+static void _dpu_encoder_kickoff_pipa_refresh(struct dpu_encoder_virt *dpu_enc)
+{
+	unsigned long lock_flags;
+	bool dsi_locked = false;
+	unsigned int i;
+
+	dpu_enc->pipa_refresh_pending = false;
+
+	dpu_encoder_pipa_wait_active(&dpu_enc->base,
+				     &dpu_enc->pipa_refresh_old_mode);
+
+#if IS_ENABLED(CONFIG_DRM_MSM_DSI)
+	if (!WARN_ON(msm_dsi_manager_refresh_lock()))
+		dsi_locked = true;
+#endif
+
+	/*
+	 * Arm DSI timing DB/flush, DPU INTF timing registers, and CTL_FLUSH in
+	 * one IRQ-disabled critical section during early active scan so DSI and
+	 * DPU can never latch an HFP/VFP mode change on different VSYNCs.
+	 */
+	spin_lock_irqsave(&dpu_enc->enc_spinlock, lock_flags);
+#if IS_ENABLED(CONFIG_DRM_MSM_DSI)
+	if (dsi_locked)
+		msm_dsi_manager_refresh_arm_locked(&dpu_enc->pipa_refresh_new_mode);
+#endif
+	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
+		struct dpu_encoder_phys *phys = dpu_enc->phys_encs[i];
+
+		phys->ops.refresh_timing(phys);
+		phys->hw_ctl->ops.update_pending_flush_intf(phys->hw_ctl,
+			phys->hw_intf->idx);
+	}
+	_dpu_encoder_kickoff_phys_locked(dpu_enc);
+	spin_unlock_irqrestore(&dpu_enc->enc_spinlock, lock_flags);
+
+#if IS_ENABLED(CONFIG_DRM_MSM_DSI)
+	if (dsi_locked)
+		msm_dsi_manager_refresh_unlock();
+#endif
 }
 
 /**
@@ -2161,7 +2289,10 @@ void dpu_encoder_kickoff(struct drm_encoder *drm_enc)
 	trace_dpu_enc_kickoff(DRMID(drm_enc));
 
 	/* All phys encs are ready to go, trigger the kickoff */
-	_dpu_encoder_kickoff_phys(dpu_enc);
+	if (dpu_enc->pipa_refresh_pending)
+		_dpu_encoder_kickoff_pipa_refresh(dpu_enc);
+	else
+		_dpu_encoder_kickoff_phys(dpu_enc);
 
 	/* allow phys encs to handle any post-kickoff business */
 	for (i = 0; i < dpu_enc->num_phys_encs; i++) {

@@ -12,6 +12,7 @@
 #include <linux/types.h>
 
 struct dma_heap;
+struct cma;
 
 /**
  * struct dma_heap_ops - ops to operate on a given heap
@@ -117,5 +118,14 @@ int dma_heap_bufferfd_alloc(struct dma_heap *heap, size_t len,
 			    u64 heap_flags);
 
 extern bool mem_accounting;
+
+#ifdef CONFIG_DMABUF_HEAPS_CMA
+int dma_heap_add_cma(struct cma *cma, const char *name);
+#else
+static inline int dma_heap_add_cma(struct cma *cma, const char *name)
+{
+	return -EOPNOTSUPP;
+}
+#endif
 
 #endif /* _DMA_HEAPS_H */

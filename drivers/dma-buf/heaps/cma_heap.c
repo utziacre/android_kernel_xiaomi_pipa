@@ -371,7 +371,7 @@ static const struct dma_heap_ops cma_heap_ops = {
 	.allocate = cma_heap_allocate,
 };
 
-static int __init __add_cma_heap(struct cma *cma, const char *name)
+static int __add_cma_heap(struct cma *cma, const char *name)
 {
 	struct dma_heap_export_info exp_info;
 	struct cma_heap *cma_heap;
@@ -395,6 +395,15 @@ static int __init __add_cma_heap(struct cma *cma, const char *name)
 
 	return 0;
 }
+
+int dma_heap_add_cma(struct cma *cma, const char *name)
+{
+	if (!cma || !name)
+		return -EINVAL;
+
+	return __add_cma_heap(cma, name);
+}
+EXPORT_SYMBOL_GPL(dma_heap_add_cma);
 
 static int __init add_cma_heaps(void)
 {

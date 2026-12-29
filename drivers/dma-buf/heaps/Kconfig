@@ -20,3 +20,10 @@ config DMABUF_HEAPS_CMA
 	  Choose this option to enable dma-buf CMA heap. This heap is backed
 	  by the Contiguous Memory Allocator (CMA). If your system has these
 	  regions, you should say Y here.
+config DMABUF_HEAPS_LEGACY_ION
+	bool "Legacy /dev/ion compatibility shim over DMA-BUF heaps"
+	depends on DMABUF_HEAPS && DMABUF_HEAPS_SYSTEM && DMABUF_HEAPS_CMA
+	help
+	  Provides a /dev/ion compatibility device translating ION v2
+	  ION_IOC_HEAP_QUERY and ION_IOC_ALLOC requests onto the kernel's
+	  DMA-BUF system and QSEECOM CMA heaps.

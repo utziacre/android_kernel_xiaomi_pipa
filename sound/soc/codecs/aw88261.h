@@ -607,6 +607,8 @@ struct aw88261 {
 	unsigned int rxr_slotvld_mask;
 
 	bool phase_sync;
+	bool fmt_set;
+	bool tdm_set;
 };
 
 #endif

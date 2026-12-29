@@ -12,6 +12,7 @@
 #include <linux/i2c.h>
 #include <linux/firmware.h>
 #include <linux/bitops.h>
+#include <linux/gpio/consumer.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <sound/soc.h>
@@ -130,29 +131,38 @@ static int aw88261_dev_configure_syspll(struct aw88261 *aw88261)
 	struct aw_device *aw_dev = aw88261->aw_pa;
 	int ret;
 
+	/*
+	 * Preserve ACF-programmed TDM/I2S/PLL registers when the machine driver
+	 * relies on firmware register profiles instead of calling set_fmt/set_tdm_slot.
+	 */
+	if (!aw88261->tdm_set && !aw88261->fmt_set)
+		return aw88261_dev_check_pll(aw_dev);
+
 	/* Configure TDM slots (I2S is represented as no slots) */
-	ret = regmap_update_bits(aw_dev->regmap, AW88261_I2SCTRL2_REG,
-			~AW88261_SLOT_NUM_MASK, aw88261->slot_num_value);
-	if (ret)
-		return ret;
+	if (aw88261->tdm_set) {
+		ret = regmap_update_bits(aw_dev->regmap, AW88261_I2SCTRL2_REG,
+				~AW88261_SLOT_NUM_MASK, aw88261->slot_num_value);
+		if (ret)
+			return ret;
 
-	ret = regmap_update_bits(aw_dev->regmap, AW88261_I2SCTRL2_REG,
-			~AW88261_I2S_TX_SLOTVLD_MASK,
-			aw88261->tx_slotvld_mask);
-	if (ret)
-		return ret;
+		ret = regmap_update_bits(aw_dev->regmap, AW88261_I2SCTRL2_REG,
+				~AW88261_I2S_TX_SLOTVLD_MASK,
+				aw88261->tx_slotvld_mask);
+		if (ret)
+			return ret;
 
-	ret = regmap_update_bits(aw_dev->regmap, AW88261_I2SCTRL2_REG,
-			~AW88261_I2S_RXL_SLOTVLD_MASK,
-			aw88261->rxl_slotvld_mask);
-	if (ret)
-		return ret;
+		ret = regmap_update_bits(aw_dev->regmap, AW88261_I2SCTRL2_REG,
+				~AW88261_I2S_RXL_SLOTVLD_MASK,
+				aw88261->rxl_slotvld_mask);
+		if (ret)
+			return ret;
 
-	ret = regmap_update_bits(aw_dev->regmap, AW88261_I2SCTRL2_REG,
-			~AW88261_I2S_RXR_SLOTVLD_MASK,
-			aw88261->rxr_slotvld_mask);
-	if (ret)
-		return ret;
+		ret = regmap_update_bits(aw_dev->regmap, AW88261_I2SCTRL2_REG,
+				~AW88261_I2S_RXR_SLOTVLD_MASK,
+				aw88261->rxr_slotvld_mask);
+		if (ret)
+			return ret;
+	}
 
 	/* PLL divider must be used for 8/16/32 kHz modes */
 	ret = regmap_update_bits(aw_dev->regmap, AW88261_PLLCTRL1_REG,
@@ -169,7 +179,7 @@ static int aw88261_dev_configure_syspll(struct aw88261 *aw88261)
 	/* The bit clock (BCK) defines the length of a frame */
 	ret = regmap_update_bits(aw_dev->regmap, AW88261_I2SCTRL1_REG,
 			~AW88261_I2SBCK_MASK,
-			(aw88261->tdm_bck_value != AW88261_TDM_BCK_UNSET)
+			(aw88261->tdm_set && aw88261->tdm_bck_value != AW88261_TDM_BCK_UNSET)
 			? aw88261->tdm_bck_value : aw88261->bck_value);
 	if (ret)
 		return ret;
@@ -180,17 +190,19 @@ static int aw88261_dev_configure_syspll(struct aw88261 *aw88261)
 	if (ret)
 		return ret;
 
-	/* The I2S interface mode (Philips standard, LSB/MSB justified) */
-	ret = regmap_update_bits(aw_dev->regmap, AW88261_I2SCTRL1_REG,
-			~AW88261_I2SMD_MASK, aw88261->md_value);
-	if (ret)
-		return ret;
+	if (aw88261->fmt_set) {
+		/* The I2S interface mode (Philips standard, LSB/MSB justified) */
+		ret = regmap_update_bits(aw_dev->regmap, AW88261_I2SCTRL1_REG,
+				~AW88261_I2SMD_MASK, aw88261->md_value);
+		if (ret)
+			return ret;
 
-	/* The polarity of the bit clock (BCK) */
-	ret = regmap_update_bits(aw_dev->regmap, AW88261_SYSCTRL_REG,
-			~AW88261_BCKINV_MASK, aw88261->bck_inv_value);
-	if (ret)
-		return ret;
+		/* The polarity of the bit clock (BCK) */
+		ret = regmap_update_bits(aw_dev->regmap, AW88261_SYSCTRL_REG,
+				~AW88261_BCKINV_MASK, aw88261->bck_inv_value);
+		if (ret)
+			return ret;
+	}
 
 	return aw88261_dev_check_pll(aw_dev);
 }
@@ -690,6 +702,8 @@ static int aw88261_set_fmt(struct snd_soc_dai *dai, unsigned int fmt)
 		return -EINVAL;
 	}
 
+	aw88261->fmt_set = true;
+
 	return 0;
 }
 
@@ -800,6 +814,7 @@ static int aw88261_set_tdm_slot(struct snd_soc_dai *dai,
 		aw88261->tx_slotvld_mask = 0 << AW88261_I2S_TX_SLOTVLD_START_BIT;
 		aw88261->rxl_slotvld_mask = 0 << AW88261_I2S_RXL_SLOTVLD_START_BIT;
 		aw88261->rxr_slotvld_mask = 1 << AW88261_I2S_RXR_SLOTVLD_START_BIT;
+		aw88261->tdm_set = true;
 		return 0;
 	case 1:
 		aw88261->slot_num_value = AW88261_SLOT_NUM_TDM1S_VALUE;
@@ -861,6 +876,8 @@ static int aw88261_set_tdm_slot(struct snd_soc_dai *dai,
 
 		aw88261->rxr_slotvld_mask = chan << AW88261_I2S_RXR_SLOTVLD_START_BIT;
 	}
+
+	aw88261->tdm_set = true;
 
 	return 0;
 }
@@ -1283,13 +1300,31 @@ static int aw88261_init(struct aw88261 *aw88261, struct i2c_client *i2c, struct 
 	return ret;
 }
 
+static void aw88261_assert_reset(void *data)
+{
+	gpiod_set_value_cansleep(data, 1);
+}
+
 static int aw88261_i2c_probe(struct i2c_client *i2c)
 {
 	struct aw88261 *aw88261;
+	struct gpio_desc *reset;
 	int ret;
 
 	if (!i2c_check_functionality(i2c->adapter, I2C_FUNC_I2C))
 		return dev_err_probe(&i2c->dev, -ENXIO, "check_functionality failed");
+
+	reset = devm_gpiod_get_optional(&i2c->dev, "reset", GPIOD_OUT_HIGH);
+	if (IS_ERR(reset))
+		return dev_err_probe(&i2c->dev, PTR_ERR(reset), "failed to get reset GPIO\n");
+	if (reset) {
+		usleep_range(1000, 1100);
+		gpiod_set_value_cansleep(reset, 0);
+		usleep_range(2000, 2100);
+		ret = devm_add_action_or_reset(&i2c->dev, aw88261_assert_reset, reset);
+		if (ret)
+			return ret;
+	}
 
 	aw88261 = devm_kzalloc(&i2c->dev, sizeof(*aw88261), GFP_KERNEL);
 	if (!aw88261)
@@ -1329,6 +1364,12 @@ static int aw88261_i2c_probe(struct i2c_client *i2c)
 
 	return ret;
 }
+
+static const struct of_device_id aw88261_of_match[] = {
+	{ .compatible = "awinic,aw88261" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, aw88261_of_match);
 
 static const struct i2c_device_id aw88261_i2c_id[] = {
 	{ .name = "aw88261" },

@@ -517,6 +517,8 @@ struct adc5_channels {
 		  _pre, _scale)						\
 
 static const struct adc5_channels adc5_chans_pmic[ADC5_MAX_CHANNEL] = {
+	[ADC5_BAT_THERM_100K_PU] = ADC5_CHAN_TEMP("batt_therm_100k_pu", 0,
+					SCALE_HW_CALIB_BATT_THERM_100K)
 	[ADC5_REF_GND]		= ADC5_CHAN_VOLT("ref_gnd", 0,
 					SCALE_HW_CALIB_DEFAULT)
 	[ADC5_1P25VREF]		= ADC5_CHAN_VOLT("vref_1p25", 0,

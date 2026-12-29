@@ -305,6 +305,25 @@ static int qcom_vadc_scale_hw_calib_volt(
 				const struct u32_fract *prescale,
 				const struct adc5_data *data,
 				u16 adc_code, int *result_uv);
+#include "qcom-adc5-batt-therm.h"
+
+static int qcom_vadc_map_voltage_temp(const struct vadc_map_pt *pts,
+				      u32 tablesize, s32 input, int *output);
+
+static int qcom_vadc_scale_hw_batt_therm_100k(
+				const struct u32_fract *prescale,
+				const struct adc5_data *data,
+				u16 adc_code, int *result_mdec)
+{
+	int voltage;
+
+	if (adc_code > VADC5_MAX_CODE)
+		return -EINVAL;
+	voltage = div_u64((u64)adc_code * 1875, data->full_scale_code_volt);
+	return qcom_vadc_map_voltage_temp(adcmap_batt_therm_100k,
+			ARRAY_SIZE(adcmap_batt_therm_100k), voltage, result_mdec);
+}
+
 static int qcom_vadc_scale_hw_calib_therm(
 				const struct u32_fract *prescale,
 				const struct adc5_data *data,
@@ -331,6 +350,7 @@ static int qcom_vadc7_scale_hw_calib_die_temp(
 				u16 adc_code, int *result_mdec);
 
 static const struct qcom_adc5_scale_type scale_adc5_fn[] = {
+	[SCALE_HW_CALIB_BATT_THERM_100K] = {qcom_vadc_scale_hw_batt_therm_100k},
 	[SCALE_HW_CALIB_DEFAULT] = {qcom_vadc_scale_hw_calib_volt},
 	[SCALE_HW_CALIB_THERM_100K_PULLUP] = {qcom_vadc_scale_hw_calib_therm},
 	[SCALE_HW_CALIB_XOTHERM] = {qcom_vadc_scale_hw_calib_therm},

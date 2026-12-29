@@ -201,6 +201,14 @@ static bool fw_run_sysfs_fallback(u32 opt_flags)
 	if ((opt_flags & FW_OPT_NOFALLBACK_SYSFS))
 		return false;
 
+	/*
+	 * Userspace (ueventd) is not running before SYSTEM_RUNNING, so a
+	 * synchronous sysfs fallback wait can never be serviced and would
+	 * stall early kernel boot for the full 60-second timeout.
+	 */
+	if (system_state < SYSTEM_RUNNING && !(opt_flags & FW_OPT_NOWAIT))
+		return false;
+
 	/* Also permit LSMs and IMA to fail firmware sysfs fallback */
 	ret = security_kernel_load_data(LOADING_FIRMWARE, true);
 	if (ret < 0)

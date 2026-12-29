@@ -8,6 +8,7 @@
 #include "cam_flash_soc.h"
 #include "cam_flash_core.h"
 #include "cam_common_util.h"
+#include "cam_res_mgr_api.h"
 
 static int32_t cam_flash_driver_cmd(struct cam_flash_ctrl *fctrl,
 		void *arg, struct cam_flash_private_soc *soc_private)
@@ -307,14 +308,14 @@ static long cam_flash_subdev_do_ioctl(struct v4l2_subdev *sd,
 }
 #endif
 
-static int cam_flash_platform_remove(struct platform_device *pdev)
+static void cam_flash_platform_remove(struct platform_device *pdev)
 {
 	struct cam_flash_ctrl *fctrl;
 
 	fctrl = platform_get_drvdata(pdev);
 	if (!fctrl) {
 		CAM_ERR(CAM_FLASH, "Flash device is NULL");
-		return 0;
+		return;
 	}
 
 	CAM_INFO(CAM_FLASH, "Platform remove invoked");
@@ -326,17 +327,16 @@ static int cam_flash_platform_remove(struct platform_device *pdev)
 	v4l2_set_subdevdata(&fctrl->v4l2_dev_str.sd, NULL);
 	kfree(fctrl);
 
-	return 0;
 }
 
-static int32_t cam_flash_i2c_driver_remove(struct i2c_client *client)
+static void cam_flash_i2c_driver_remove(struct i2c_client *client)
 {
 	int32_t rc = 0;
 	struct cam_flash_ctrl *fctrl = i2c_get_clientdata(client);
 	/* Handle I2C Devices */
 	if (!fctrl) {
 		CAM_ERR(CAM_FLASH, "Flash device is NULL");
-		return -EINVAL;
+		return;
 	}
 
 	CAM_INFO(CAM_FLASH, "i2c driver remove invoked");
@@ -344,7 +344,6 @@ static int32_t cam_flash_i2c_driver_remove(struct i2c_client *client)
 	kfree(fctrl->i2c_data.per_frame);
 	fctrl->i2c_data.per_frame = NULL;
 	kfree(fctrl);
-	return rc;
 }
 
 static int cam_flash_subdev_open(struct v4l2_subdev *sd,
@@ -411,7 +410,7 @@ static int cam_flash_init_subdev(struct cam_flash_ctrl *fctrl)
 {
 	int rc = 0;
 
-	strlcpy(fctrl->device_name, CAM_FLASH_NAME,
+	strscpy(fctrl->device_name, CAM_FLASH_NAME,
 		sizeof(fctrl->device_name));
 	fctrl->v4l2_dev_str.internal_ops =
 		&cam_flash_internal_ops;
@@ -562,6 +561,25 @@ free_gpio_resource:
 	kfree(fctrl->soc_info.gpio_data);
 	fctrl->soc_info.gpio_data = NULL;
 free_resource:
+	if (fctrl->switch_trigger) {
+		cam_res_mgr_led_trigger_unregister(fctrl->switch_trigger);
+		fctrl->switch_trigger = NULL;
+	}
+	for (i = 0; i < fctrl->flash_num_sources; i++) {
+		if (fctrl->flash_trigger[i]) {
+			cam_res_mgr_led_trigger_unregister(
+				fctrl->flash_trigger[i]);
+			fctrl->flash_trigger[i] = NULL;
+		}
+	}
+	for (i = 0; i < fctrl->torch_num_sources; i++) {
+		if (fctrl->torch_trigger[i]) {
+			cam_res_mgr_led_trigger_unregister(
+				fctrl->torch_trigger[i]);
+			fctrl->torch_trigger[i] = NULL;
+		}
+	}
+	platform_set_drvdata(pdev, NULL);
 	kfree(fctrl->i2c_data.per_frame);
 	kfree(fctrl->soc_info.soc_private);
 	cam_soc_util_release_platform_resource(&fctrl->soc_info);
@@ -572,15 +590,13 @@ free_resource:
 	return rc;
 }
 
-static int32_t cam_flash_i2c_driver_probe(struct i2c_client *client,
-	const struct i2c_device_id *id)
+static int32_t cam_flash_i2c_driver_probe(struct i2c_client *client)
 {
 	int32_t rc = 0, i = 0;
 	struct cam_flash_ctrl *fctrl;
 
-	if (client == NULL || id == NULL) {
-		CAM_ERR(CAM_FLASH, "Invalid Args client: %pK id: %pK",
-			client, id);
+	if (client == NULL) {
+		CAM_ERR(CAM_FLASH, "Invalid Args client: %pK", client);
 		return -EINVAL;
 	}
 

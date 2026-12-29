@@ -15,7 +15,9 @@
 #include <linux/i2c.h>
 #include <linux/regulator/consumer.h>
 #include <linux/debugfs.h>
-#include <linux/of_fdt.h>
+#include <linux/pinctrl/consumer.h>
+#include <linux/pm_domain.h>
+#include <linux/pm_runtime.h>
 
 #include "cam_io_util.h"
 #include <uapi/media/cam_defs.h>
@@ -111,10 +113,16 @@ struct cam_soc_pinctrl_info {
  * @gpio_delay_tbl:            It is list of al requested gpios delay
  * @gpio_delay_tbl_size:       It is size of requested gpios delay
  **/
+struct cam_gpio {
+	unsigned int gpio;
+	unsigned long flags;
+	const char *label;
+};
+
 struct cam_soc_gpio_data {
-	struct gpio *cam_gpio_common_tbl;
+	struct cam_gpio *cam_gpio_common_tbl;
 	uint8_t cam_gpio_common_tbl_size;
-	struct gpio *cam_gpio_req_tbl;
+	struct cam_gpio *cam_gpio_req_tbl;
 	uint8_t cam_gpio_req_tbl_size;
 	uint32_t *gpio_delay_tbl;
 	uint8_t gpio_delay_tbl_size;
@@ -179,6 +187,7 @@ struct cam_hw_soc_info {
 	const char                     *dev_name;
 	const char                     *irq_name;
 	struct resource                *irq_line;
+	struct resource                 irq_res;
 	void                           *irq_data;
 	const char                     *compatible;
 
@@ -219,6 +228,9 @@ struct cam_hw_soc_info {
 	bool                            clk_control_enable;
 	bool                            cam_cx_ipeak_enable;
 	int32_t                         cam_cx_ipeak_bit;
+	bool                            pm_domain_enabled;
+	struct device                  *pd_devs[4];
+	int                             num_pds;
 
 	void                           *soc_private;
 };
@@ -325,6 +337,9 @@ int cam_soc_util_get_level_from_string(const char *string,
  *
  * @return:             Success or failure
  */
+int cam_soc_util_power_domains_enable(struct cam_hw_soc_info *soc_info);
+void cam_soc_util_power_domains_disable(struct cam_hw_soc_info *soc_info);
+
 int cam_soc_util_get_dt_properties(struct cam_hw_soc_info *soc_info);
 
 /**

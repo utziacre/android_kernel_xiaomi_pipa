@@ -1,33 +1,14 @@
 # SPDX-License-Identifier: GPL-2.0-only
 
-# auto-detect subdirs
-ifeq ($(CONFIG_ARCH_KONA), y)
-include $(srctree)/techpack/camera/config/konacamera.conf
-endif
+ifdef CONFIG_SPECTRA_CAMERA
+export CONFIG_SPECTRA_CAMERA_KONA=y
 
-ifeq ($(CONFIG_ARCH_LITO), y)
-include $(srctree)/techpack/camera/config/litocamera.conf
-endif
+subdir-ccflags-y += \
+	-DCONFIG_SPECTRA_CAMERA=1 \
+	-DCONFIG_SPECTRA_CAMERA_KONA=1 \
+	-fstrict-flex-arrays=0 \
+	-I$(srctree)/drivers/media/platform/qcom/spectra/include/uapi \
+	-I$(srctree)/drivers/media/platform/qcom/spectra/include
 
-ifeq ($(CONFIG_ARCH_KONA), y)
-LINUXINCLUDE    += \
-		-include $(srctree)/techpack/camera/config/konacameraconf.h
-endif
-
-ifeq ($(CONFIG_ARCH_LITO), y)
-LINUXINCLUDE    += \
-		-include $(srctree)/techpack/camera/config/litocameraconf.h
-endif
-
-ifdef CONFIG_SPECTRA_CAMERA_KONA
-# Use USERINCLUDE when you must reference the UAPI directories only.
-USERINCLUDE     += \
-                -I$(srctree)/techpack/camera/include/uapi
-
-# Use LINUXINCLUDE when you must reference the include/ directory.
-# Needed to be compatible with the O= option
-LINUXINCLUDE    += \
-                -I$(srctree)/techpack/camera/include/uapi \
-                -I$(srctree)/techpack/camera/include
 obj-y += drivers/
 endif

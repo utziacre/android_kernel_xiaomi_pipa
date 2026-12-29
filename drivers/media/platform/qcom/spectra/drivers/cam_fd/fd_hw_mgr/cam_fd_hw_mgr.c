@@ -6,6 +6,7 @@
 
 #include <linux/module.h>
 #include <linux/kernel.h>
+#include <linux/of_platform.h>
 #include <media/cam_cpas.h>
 #include <media/cam_req_mgr.h>
 
@@ -387,8 +388,8 @@ static int cam_fd_mgr_util_pdev_get_hw_intf(struct device_node *of_node,
 
 	hw_intf = (struct cam_hw_intf *)platform_get_drvdata(child_pdev);
 	if (!hw_intf) {
-		CAM_ERR(CAM_FD, "No driver data for child device");
-		rc = -ENODEV;
+		CAM_DBG(CAM_FD, "Deferring for child device %s", name);
+		rc = -EPROBE_DEFER;
 		goto put_node;
 	}
 

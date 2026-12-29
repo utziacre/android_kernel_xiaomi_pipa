@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config SPECTRA_CAMERA
+	bool "Qualcomm Spectra 480 camera subsystem driver (SM8250)"
+	depends on ARCH_QCOM && VIDEO_DEV && MEDIA_CONTROLLER && IOMMU_API && DMABUF_HEAPS
+	select VIDEOBUF2_CORE
+	select V4L2_FWNODE
+	help
+	  Enable the Qualcomm Spectra 480 camera subsystem driver for SM8250
+	  platforms (such as Xiaomi Pad 6 / pipa), providing the CamX/CHI
+	  compatible camera request manager, sync, SMMU, CPAS, CDM, IFE/CSID,
+	  ICP/BPS/IPE, JPEG, FD, CCI, CSIPHY, and sensor drivers.

@@ -13,7 +13,6 @@
 
 #include <dt-bindings/msm/msm-camera.h>
 
-#include <soc/qcom/scm.h>
 #include <cam_mem_mgr.h>
 #include <cam_cpas_api.h>
 
@@ -32,24 +31,12 @@ module_param(csiphy_dump, int, 0644);
 static int cam_csiphy_notify_secure_mode(struct csiphy_device *csiphy_dev,
 	bool protect, int32_t offset)
 {
-	struct scm_desc desc = {0};
-
 	if (offset >= CSIPHY_MAX_INSTANCES_PER_PHY) {
 		CAM_ERR(CAM_CSIPHY, "Invalid CSIPHY offset");
 		return -EINVAL;
 	}
 
-	desc.arginfo = SCM_ARGS(2, SCM_VAL, SCM_VAL);
-	desc.args[0] = protect;
-	desc.args[1] = csiphy_dev->csiphy_info[offset].csiphy_cpas_cp_reg_mask;
-
-	if (scm_call2(SCM_SIP_FNID(SCM_SVC_CAMERASS, SECURE_SYSCALL_ID_2),
-		&desc)) {
-		CAM_ERR(CAM_CSIPHY, "scm call to hypervisor failed");
-		return -EINVAL;
-	}
-
-	return 0;
+	return -EOPNOTSUPP;
 }
 
 int32_t cam_csiphy_get_instance_offset(

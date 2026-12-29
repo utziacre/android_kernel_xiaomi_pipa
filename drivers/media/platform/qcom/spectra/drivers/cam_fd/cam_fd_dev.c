@@ -105,9 +105,17 @@ static int cam_fd_dev_probe(struct platform_device *pdev)
 	struct cam_hw_mgr_intf hw_mgr_intf;
 	struct cam_node *node;
 
+	rc = cam_fd_hw_mgr_init(pdev->dev.of_node, &hw_mgr_intf);
+	if (rc) {
+		if (rc != -EPROBE_DEFER)
+			CAM_ERR(CAM_FD, "Failed in initializing FD HW manager, rc=%d",
+				rc);
+		return rc;
+	}
+
 	g_fd_dev.sd.internal_ops = &cam_fd_subdev_internal_ops;
 
-	/* Initialize the v4l2 subdevice first. (create cam_node) */
+	/* Initialize the v4l2 subdevice after HW manager is ready. */
 	rc = cam_subdev_probe(&g_fd_dev.sd, pdev, CAM_FD_DEV_NAME,
 		CAM_FD_DEVICE_TYPE);
 	if (rc) {
@@ -115,13 +123,6 @@ static int cam_fd_dev_probe(struct platform_device *pdev)
 		return rc;
 	}
 	node = (struct cam_node *) g_fd_dev.sd.token;
-
-	rc = cam_fd_hw_mgr_init(pdev->dev.of_node, &hw_mgr_intf);
-	if (rc) {
-		CAM_ERR(CAM_FD, "Failed in initializing FD HW manager, rc=%d",
-			rc);
-		goto unregister_subdev;
-	}
 
 	for (i = 0; i < CAM_CTX_MAX; i++) {
 		rc = cam_fd_context_init(&g_fd_dev.fd_ctx[i],
@@ -160,7 +161,7 @@ unregister_subdev:
 	return rc;
 }
 
-static int cam_fd_dev_remove(struct platform_device *pdev)
+static void cam_fd_dev_remove(struct platform_device *pdev)
 {
 	int i, rc;
 
@@ -182,7 +183,6 @@ static int cam_fd_dev_remove(struct platform_device *pdev)
 	mutex_destroy(&g_fd_dev.lock);
 	g_fd_dev.probe_done = false;
 
-	return rc;
 }
 
 static const struct of_device_id cam_fd_dt_match[] = {

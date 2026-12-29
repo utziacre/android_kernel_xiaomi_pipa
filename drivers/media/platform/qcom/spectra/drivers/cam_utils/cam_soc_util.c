@@ -8,7 +8,7 @@
 #include <linux/clk.h>
 #include <linux/slab.h>
 #include <linux/gpio.h>
-#include <linux/of_gpio.h>
+#include <linux/gpio/consumer.h>
 #include "cam_soc_util.h"
 #include "cam_debug_util.h"
 #include "cam_cx_ipeak.h"
@@ -978,7 +978,7 @@ static int cam_soc_util_get_dt_gpio_req_tbl(struct device_node *of_node,
 	if (!val_array)
 		return -ENOMEM;
 
-	gconf->cam_gpio_req_tbl = kcalloc(count, sizeof(struct gpio),
+	gconf->cam_gpio_req_tbl = kcalloc(count, sizeof(struct cam_gpio),
 		GFP_KERNEL);
 	if (!gconf->cam_gpio_req_tbl) {
 		rc = -ENOMEM;
@@ -1109,7 +1109,7 @@ static int cam_soc_util_get_gpio_info(struct cam_hw_soc_info *soc_info)
 		return -EINVAL;
 	}
 
-	gpio_array_size = of_gpio_count(of_node);
+	gpio_array_size = gpiod_count(soc_info->dev, NULL);
 
 	if (gpio_array_size <= 0)
 		return 0;
@@ -1121,7 +1121,17 @@ static int cam_soc_util_get_gpio_info(struct cam_hw_soc_info *soc_info)
 		goto free_gpio_conf;
 
 	for (i = 0; i < gpio_array_size; i++) {
-		gpio_array[i] = of_get_gpio(of_node, i);
+		struct gpio_desc *desc;
+
+		desc = gpiod_get_index(soc_info->dev, NULL, i, GPIOD_ASIS);
+		if (IS_ERR(desc)) {
+			rc = PTR_ERR(desc);
+			CAM_ERR(CAM_UTIL, "failed to get gpio index %d rc=%d",
+				i, rc);
+			goto free_gpio_array;
+		}
+		gpio_array[i] = desc_to_gpio(desc);
+		gpiod_put(desc);
 		CAM_DBG(CAM_UTIL, "gpio_array[%d] = %d", i, gpio_array[i]);
 	}
 
@@ -1137,7 +1147,7 @@ static int cam_soc_util_get_gpio_info(struct cam_hw_soc_info *soc_info)
 	}
 
 	gconf->cam_gpio_common_tbl = kcalloc(gpio_array_size,
-				sizeof(struct gpio), GFP_KERNEL);
+				sizeof(struct cam_gpio), GFP_KERNEL);
 	if (!gconf->cam_gpio_common_tbl) {
 		rc = -ENOMEM;
 		goto free_gpio_array;
@@ -1168,7 +1178,7 @@ static int cam_soc_util_request_gpio_table(
 	uint8_t size = 0;
 	struct cam_soc_gpio_data *gpio_conf =
 			soc_info->gpio_data;
-	struct gpio *gpio_tbl = NULL;
+	struct cam_gpio *gpio_tbl = NULL;
 
 
 	if (!gpio_conf) {
@@ -1206,7 +1216,8 @@ static int cam_soc_util_request_gpio_table(
 			}
 		}
 	} else {
-		gpio_free_array(gpio_tbl, size);
+		for (i = 0; i < size; i++)
+			gpio_free(gpio_tbl[i].gpio);
 	}
 
 	return rc;
@@ -1284,6 +1295,8 @@ static int cam_soc_util_get_dt_regulator_info
 	return rc;
 }
 
+static int cam_soc_util_setup_power_domains(struct cam_hw_soc_info *soc_info);
+
 int cam_soc_util_get_dt_properties(struct cam_hw_soc_info *soc_info)
 {
 	struct device_node *of_node = NULL;
@@ -1344,14 +1357,18 @@ int cam_soc_util_get_dt_properties(struct cam_hw_soc_info *soc_info)
 			soc_info->dev_name);
 		rc = 0;
 	} else {
-		soc_info->irq_line =
-			platform_get_resource_byname(soc_info->pdev,
-			IORESOURCE_IRQ, soc_info->irq_name);
-		if (!soc_info->irq_line) {
-			CAM_ERR(CAM_UTIL, "no irq resource");
-			rc = -ENODEV;
-			return rc;
+		int irq = platform_get_irq_byname(soc_info->pdev,
+			soc_info->irq_name);
+		if (irq < 0) {
+			CAM_ERR(CAM_UTIL, "no irq resource %s rc=%d",
+				soc_info->irq_name, irq);
+			return irq;
 		}
+		soc_info->irq_res.start = irq;
+		soc_info->irq_res.end = irq;
+		soc_info->irq_res.flags = IORESOURCE_IRQ;
+		soc_info->irq_res.name = soc_info->irq_name;
+		soc_info->irq_line = &soc_info->irq_res;
 	}
 
 	rc = of_property_read_string_index(of_node, "compatible", 0,
@@ -1376,6 +1393,9 @@ int cam_soc_util_get_dt_properties(struct cam_hw_soc_info *soc_info)
 
 	if (of_find_property(of_node, "qcom,cam-cx-ipeak", NULL))
 		rc = cam_cx_ipeak_register_cx_ipeak(soc_info);
+
+	if (!rc)
+		rc = cam_soc_util_setup_power_domains(soc_info);
 
 	return rc;
 }
@@ -1585,6 +1605,108 @@ disable_rgltr:
 	return rc;
 }
 
+static int cam_soc_util_setup_power_domains(struct cam_hw_soc_info *soc_info)
+{
+	struct device *dev = soc_info->dev;
+	int count, i;
+
+	if (soc_info->pm_domain_enabled || soc_info->num_pds > 0)
+		return 0;
+
+	soc_info->num_pds = 0;
+	soc_info->pm_domain_enabled = false;
+
+	if (!dev || !dev->of_node)
+		return 0;
+
+	if (dev->pm_domain) {
+		if (!pm_runtime_enabled(dev))
+			pm_runtime_enable(dev);
+		soc_info->pm_domain_enabled = true;
+		return 0;
+	}
+
+	count = of_count_phandle_with_args(dev->of_node, "power-domains",
+					   "#power-domain-cells");
+	if (count <= 1)
+		return 0;
+	if (count > ARRAY_SIZE(soc_info->pd_devs))
+		count = ARRAY_SIZE(soc_info->pd_devs);
+
+	for (i = 0; i < count; i++) {
+		struct device *pd_dev = dev_pm_domain_attach_by_id(dev, i);
+
+		if (IS_ERR_OR_NULL(pd_dev)) {
+			CAM_WARN(CAM_UTIL,
+				 "Failed to attach power-domain[%d] for %s",
+				 i, soc_info->dev_name);
+			continue;
+		}
+		soc_info->pd_devs[soc_info->num_pds++] = pd_dev;
+	}
+
+	return 0;
+}
+
+static void cam_soc_util_release_power_domains(struct cam_hw_soc_info *soc_info)
+{
+	int i;
+
+	if (soc_info->pm_domain_enabled) {
+		pm_runtime_disable(soc_info->dev);
+		soc_info->pm_domain_enabled = false;
+	}
+
+	for (i = soc_info->num_pds - 1; i >= 0; i--) {
+		if (soc_info->pd_devs[i]) {
+			dev_pm_domain_detach(soc_info->pd_devs[i], true);
+			soc_info->pd_devs[i] = NULL;
+		}
+	}
+	soc_info->num_pds = 0;
+}
+
+int cam_soc_util_power_domains_enable(struct cam_hw_soc_info *soc_info)
+{
+	int i, rc = 0;
+
+	if (soc_info->pm_domain_enabled) {
+		rc = pm_runtime_resume_and_get(soc_info->dev);
+		if (rc < 0) {
+			CAM_ERR(CAM_UTIL, "pm_runtime_resume_and_get failed for %s: %d",
+				soc_info->dev_name, rc);
+			return rc;
+		}
+		return 0;
+	}
+
+	for (i = 0; i < soc_info->num_pds; i++) {
+		rc = pm_runtime_resume_and_get(soc_info->pd_devs[i]);
+		if (rc < 0) {
+			CAM_ERR(CAM_UTIL, "pd[%d] resume failed for %s: %d",
+				i, soc_info->dev_name, rc);
+			for (i--; i >= 0; i--)
+				pm_runtime_put_sync(soc_info->pd_devs[i]);
+			return rc;
+		}
+	}
+
+	return 0;
+}
+
+void cam_soc_util_power_domains_disable(struct cam_hw_soc_info *soc_info)
+{
+	int i;
+
+	if (soc_info->pm_domain_enabled) {
+		pm_runtime_put_sync(soc_info->dev);
+		return;
+	}
+
+	for (i = soc_info->num_pds - 1; i >= 0; i--)
+		pm_runtime_put_sync(soc_info->pd_devs[i]);
+}
+
 int cam_soc_util_request_platform_resource(
 	struct cam_hw_soc_info *soc_info,
 	irq_handler_t handler, void *irq_data)
@@ -1653,10 +1775,12 @@ int cam_soc_util_request_platform_resource(
 	for (i = 0; i < soc_info->num_clk; i++) {
 		soc_info->clk[i] = clk_get(soc_info->dev,
 			soc_info->clk_name[i]);
-		if (!soc_info->clk[i]) {
-			CAM_ERR(CAM_UTIL, "get failed for %s",
-				soc_info->clk_name[i]);
-			rc = -ENOENT;
+		if (IS_ERR_OR_NULL(soc_info->clk[i])) {
+			rc = IS_ERR(soc_info->clk[i]) ?
+				PTR_ERR(soc_info->clk[i]) : -ENOENT;
+			CAM_ERR(CAM_UTIL, "get failed for %s rc=%d",
+				soc_info->clk_name[i], rc);
+			soc_info->clk[i] = NULL;
 			goto put_clk;
 		}
 	}
@@ -1670,6 +1794,10 @@ int cam_soc_util_request_platform_resource(
 		CAM_ERR(CAM_UTIL, "Failed in request gpio table, rc=%d", rc);
 		goto put_clk;
 	}
+
+	rc = cam_soc_util_setup_power_domains(soc_info);
+	if (rc)
+		goto put_clk;
 
 	if (soc_info->clk_control_enable)
 		cam_soc_util_create_clk_lvl_debugfs(soc_info);
@@ -1715,6 +1843,7 @@ unmap_base:
 		soc_info->reg_map[i].size = 0;
 	}
 
+	cam_soc_util_release_power_domains(soc_info);
 	return rc;
 }
 
@@ -1758,6 +1887,8 @@ int cam_soc_util_release_platform_resource(struct cam_hw_soc_info *soc_info)
 	/* release for gpio */
 	cam_soc_util_request_gpio_table(soc_info, false);
 
+	cam_soc_util_release_power_domains(soc_info);
+
 	if (soc_info->clk_control_enable)
 		cam_soc_util_remove_clk_lvl_debugfs(soc_info);
 
@@ -1772,9 +1903,14 @@ int cam_soc_util_enable_platform_resource(struct cam_hw_soc_info *soc_info,
 	if (!soc_info)
 		return -EINVAL;
 
+	rc = cam_soc_util_power_domains_enable(soc_info);
+	if (rc)
+		return rc;
+
 	rc = cam_soc_util_regulator_enable_default(soc_info);
 	if (rc) {
 		CAM_ERR(CAM_UTIL, "Regulators enable failed");
+		cam_soc_util_power_domains_disable(soc_info);
 		return rc;
 	}
 
@@ -1811,7 +1947,7 @@ disable_clk:
 
 disable_regulator:
 	cam_soc_util_regulator_disable_default(soc_info);
-
+	cam_soc_util_power_domains_disable(soc_info);
 
 	return rc;
 }
@@ -1831,6 +1967,7 @@ int cam_soc_util_disable_platform_resource(struct cam_hw_soc_info *soc_info,
 		cam_soc_util_clk_disable_default(soc_info);
 
 	cam_soc_util_regulator_disable_default(soc_info);
+	cam_soc_util_power_domains_disable(soc_info);
 
 	if (soc_info->pinctrl_info.pinctrl &&
 		soc_info->pinctrl_info.gpio_state_suspend)

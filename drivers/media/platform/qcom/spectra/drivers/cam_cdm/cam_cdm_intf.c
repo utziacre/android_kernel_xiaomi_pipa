@@ -416,8 +416,8 @@ int cam_cdm_intf_register_hw_cdm(struct cam_hw_intf *hw,
 		return rc;
 
 	if (get_cdm_mgr_refcount()) {
-		CAM_ERR(CAM_CDM, "CDM intf mgr get refcount failed");
-		return rc;
+		CAM_DBG(CAM_CDM, "CDM intf mgr not ready yet, deferring");
+		return -EPROBE_DEFER;
 	}
 
 	mutex_lock(&cam_cdm_mgr_lock);
@@ -430,6 +430,8 @@ int cam_cdm_intf_register_hw_cdm(struct cam_hw_intf *hw,
 		mutex_unlock(&cdm_mgr.nodes[CAM_SW_CDM_INDEX].lock);
 		cdm_mgr.cdm_count++;
 		rc = 0;
+	} else if ((type == CAM_HW_CDM) && (cdm_mgr.cdm_count == 0)) {
+		rc = -EPROBE_DEFER;
 	} else if ((type == CAM_HW_CDM) && (cdm_mgr.cdm_count > 0)) {
 		mutex_lock(&cdm_mgr.nodes[cdm_mgr.cdm_count].lock);
 		cdm_mgr.nodes[cdm_mgr.cdm_count].device = hw;
@@ -531,13 +533,13 @@ static int cam_cdm_intf_probe(struct platform_device *pdev)
 	return rc;
 }
 
-static int cam_cdm_intf_remove(struct platform_device *pdev)
+static void cam_cdm_intf_remove(struct platform_device *pdev)
 {
 	int i, rc = -EBUSY;
 
 	if (get_cdm_mgr_refcount()) {
 		CAM_ERR(CAM_CDM, "CDM intf mgr get refcount failed");
-		return rc;
+		return;
 	}
 
 	if (cam_virtual_cdm_remove(pdev)) {
@@ -570,7 +572,6 @@ static int cam_cdm_intf_remove(struct platform_device *pdev)
 
 end:
 	mutex_unlock(&cam_cdm_mgr_lock);
-	return rc;
 }
 
 static struct platform_driver cam_cdm_intf_driver = {

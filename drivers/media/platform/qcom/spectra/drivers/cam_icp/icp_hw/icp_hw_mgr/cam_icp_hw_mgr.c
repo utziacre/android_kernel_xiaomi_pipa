@@ -540,7 +540,8 @@ static int cam_icp_remove_ctx_bw(struct cam_icp_hw_mgr *hw_mgr,
 				CAM_AXI_PATH_DATA_IPE_START_OFFSET;
 			}
 
-			if (path_index >= CAM_ICP_MAX_PER_PATH_VOTES) {
+			if (path_index < 0 ||
+				path_index >= CAM_ICP_MAX_PER_PATH_VOTES) {
 				CAM_WARN(CAM_PERF,
 				"Invalid path %d, start offset=%d, max=%d",
 				ctx_data->clk_info.axi_path[i].path_data_type,
@@ -591,6 +592,7 @@ static int cam_icp_remove_ctx_bw(struct cam_icp_hw_mgr *hw_mgr,
 		memset(&ctx_data->clk_info.axi_path[0], 0,
 			CAM_ICP_MAX_PER_PATH_VOTES *
 			sizeof(struct cam_axi_per_path_bw_vote));
+		ctx_data->clk_info.num_paths = 0;
 		ctx_data->clk_info.curr_fc = 0;
 		ctx_data->clk_info.base_clk = 0;
 
@@ -1161,7 +1163,8 @@ static bool cam_icp_update_bw_v2(struct cam_icp_hw_mgr *hw_mgr,
 				CAM_AXI_PATH_DATA_IPE_START_OFFSET;
 		}
 
-		if (path_index >= CAM_ICP_MAX_PER_PATH_VOTES) {
+		if (path_index < 0 ||
+			path_index >= CAM_ICP_MAX_PER_PATH_VOTES) {
 			CAM_WARN(CAM_PERF,
 				"Invalid path %d, start offset=%d, max=%d",
 				ctx_data->clk_info.axi_path[i].path_data_type,
@@ -1205,7 +1208,8 @@ static bool cam_icp_update_bw_v2(struct cam_icp_hw_mgr *hw_mgr,
 				CAM_AXI_PATH_DATA_IPE_START_OFFSET;
 		}
 
-		if (path_index >= CAM_ICP_MAX_PER_PATH_VOTES) {
+		if (path_index < 0 ||
+			path_index >= CAM_ICP_MAX_PER_PATH_VOTES) {
 			CAM_WARN(CAM_PERF,
 				"Invalid path %d, start offset=%d, max=%d",
 				ctx_data->clk_info.axi_path[i].path_data_type,
@@ -1900,23 +1904,15 @@ static int cam_icp_hw_mgr_create_debugfs_entry(void)
 	if (!icp_hw_mgr.dentry)
 		return -ENOMEM;
 
-	if (!debugfs_create_bool("icp_pc",
+	debugfs_create_bool("icp_pc",
 		0644,
 		icp_hw_mgr.dentry,
-		&icp_hw_mgr.icp_pc_flag)) {
-		CAM_ERR(CAM_ICP, "failed to create icp_pc entry");
-		rc = -ENOMEM;
-		goto err;
-	}
+		&icp_hw_mgr.icp_pc_flag);
 
-	if (!debugfs_create_bool("ipe_bps_pc",
+	debugfs_create_bool("ipe_bps_pc",
 		0644,
 		icp_hw_mgr.dentry,
-		&icp_hw_mgr.ipe_bps_pc_flag)) {
-		CAM_ERR(CAM_ICP, "failed to create ipe_bps_pc entry");
-		rc = -ENOMEM;
-		goto err;
-	}
+		&icp_hw_mgr.ipe_bps_pc_flag);
 
 	if (!debugfs_create_file("icp_debug_clk",
 		0644,
@@ -1927,13 +1923,10 @@ static int cam_icp_hw_mgr_create_debugfs_entry(void)
 		goto err;
 	}
 
-	if (!debugfs_create_bool("a5_jtag_debug",
+	debugfs_create_bool("a5_jtag_debug",
 		0644,
 		icp_hw_mgr.dentry,
-		&icp_hw_mgr.a5_jtag_debug)) {
-		rc = -ENOMEM;
-		goto err;
-	}
+		&icp_hw_mgr.a5_jtag_debug);
 
 	if (!debugfs_create_file("a5_debug_type",
 		0644,
@@ -1962,14 +1955,10 @@ static int cam_icp_hw_mgr_create_debugfs_entry(void)
 		goto err;
 	}
 
-	if (!debugfs_create_bool("disable_ubwc_comp",
+	debugfs_create_bool("disable_ubwc_comp",
 		0644,
 		icp_hw_mgr.dentry,
-		&icp_hw_mgr.disable_ubwc_comp)) {
-		CAM_ERR(CAM_ICP, "failed to create disable_ubwc_comp");
-		rc = -ENOMEM;
-		goto err;
-	}
+		&icp_hw_mgr.disable_ubwc_comp);
 
 	/* Set default hang dump lvl */
 	icp_hw_mgr.a5_fw_dump_lvl = HFI_FW_DUMP_ON_FAILURE;
@@ -4572,7 +4561,8 @@ static int cam_icp_packet_generic_blob_handler(void *user_data,
 		}
 
 		soc_req_v2 = (struct cam_icp_clk_bw_request_v2 *)blob_data;
-		if (soc_req_v2->num_paths > CAM_ICP_MAX_PER_PATH_VOTES) {
+		if (soc_req_v2->num_paths == 0 ||
+			soc_req_v2->num_paths > CAM_ICP_MAX_PER_PATH_VOTES) {
 			CAM_ERR(CAM_PERF, "Invalid num paths: %d",
 				soc_req_v2->num_paths);
 			return -EINVAL;
@@ -5978,10 +5968,12 @@ static int cam_icp_mgr_init_devs(struct device_node *of_node)
 		child_dev_intf = (struct cam_hw_intf *)platform_get_drvdata(
 			child_pdev);
 		if (!child_dev_intf) {
-			CAM_ERR(CAM_ICP, "no child device");
 			of_node_put(child_node);
-			if (!icp_hw_mgr.ipe1_enable)
+			if (!icp_hw_mgr.ipe1_enable &&
+			    !strcmp(name, "qcom,ipe1"))
 				continue;
+			CAM_DBG(CAM_ICP, "deferring for child device %s", name);
+			rc = -EPROBE_DEFER;
 			goto compat_hw_name_failed;
 		}
 		icp_hw_mgr.devices[child_dev_intf->hw_type]
@@ -6167,9 +6159,21 @@ int cam_icp_hw_mgr_init(struct device_node *of_node, uint64_t *hw_mgr_hdl,
 	for (i = 0; i < CAM_ICP_CTX_MAX; i++)
 		mutex_init(&icp_hw_mgr.ctx_data[i].ctx_mutex);
 
-	cam_cpas_get_hw_info(&query.camera_family,
+	rc = cam_cpas_get_hw_info(&query.camera_family,
 		&query.camera_version, &query.cpas_version, &cam_caps);
-	cam_cpas_get_cpas_hw_version(&camera_hw_version);
+	if (rc) {
+		rc = -EPROBE_DEFER;
+		goto dev_init_failed;
+	}
+	rc = cam_cpas_get_cpas_hw_version(&camera_hw_version);
+	if (rc) {
+		rc = -EPROBE_DEFER;
+		goto dev_init_failed;
+	}
+
+	icp_hw_mgr.ipe0_enable = false;
+	icp_hw_mgr.ipe1_enable = false;
+	icp_hw_mgr.bps_enable = false;
 
 	if (camera_hw_version == CAM_CPAS_TITAN_480_V100) {
 		if (cam_caps & CPAS_TITAN_480_IPE0_BIT)

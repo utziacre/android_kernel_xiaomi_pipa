@@ -32,7 +32,6 @@ static struct cam_ipe_device_hw_info cam_ipe_hw_info[] = {
 		.reserved = 0,
 	},
 };
-EXPORT_SYMBOL(cam_ipe_hw_info);
 
 static char ipe_dev_name[8];
 
@@ -148,6 +147,8 @@ int cam_ipe_probe(struct platform_device *pdev)
 	rc = cam_ipe_register_cpas(&ipe_dev->soc_info,
 		core_info, ipe_dev_intf->hw_idx);
 	if (rc < 0) {
+		cam_soc_util_release_platform_resource(&ipe_dev->soc_info);
+		platform_set_drvdata(pdev, NULL);
 		kfree(ipe_dev->core_info);
 		kfree(ipe_dev);
 		kfree(ipe_dev_intf);

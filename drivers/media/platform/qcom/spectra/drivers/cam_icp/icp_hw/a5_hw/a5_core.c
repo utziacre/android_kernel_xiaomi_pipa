@@ -551,8 +551,8 @@ int cam_a5_process_cmd(void *device_priv, uint32_t cmd_type,
 		disable_ubwc_comp = (uint32_t *)cmd_args;
 
 		if (a5_soc->ubwc_config_ext) {
-			/* Invoke kernel API to determine DDR type */
-			ddr_type = of_fdt_get_ddrtype();
+			/* SM8250 (pipa) uses LPDDR5 */
+			ddr_type = DDR_TYPE_LPDDR5;
 			if ((ddr_type == DDR_TYPE_LPDDR5) ||
 				(ddr_type == DDR_TYPE_LPDDR5X))
 				index = 1;

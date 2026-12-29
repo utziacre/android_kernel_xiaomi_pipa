@@ -63,6 +63,7 @@ struct cam_flash_res {
 	struct list_head   list;
 	const char         *name;
 	struct led_trigger *trigger;
+	int                ref_count;
 };
 
 /**

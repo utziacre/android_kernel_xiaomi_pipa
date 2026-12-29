@@ -94,7 +94,7 @@ static const struct v4l2_subdev_internal_ops cam_jpeg_subdev_internal_ops = {
 	.open = cam_jpeg_subdev_open,
 };
 
-static int cam_jpeg_dev_remove(struct platform_device *pdev)
+static void cam_jpeg_dev_remove(struct platform_device *pdev)
 {
 	int rc;
 	int i;
@@ -110,7 +110,6 @@ static int cam_jpeg_dev_remove(struct platform_device *pdev)
 	if (rc)
 		CAM_ERR(CAM_JPEG, "Unregister failed %d", rc);
 
-	return rc;
 }
 
 static int cam_jpeg_dev_probe(struct platform_device *pdev)
@@ -121,6 +120,14 @@ static int cam_jpeg_dev_probe(struct platform_device *pdev)
 	struct cam_node *node;
 	int iommu_hdl = -1;
 
+	rc = cam_jpeg_hw_mgr_init(pdev->dev.of_node,
+		(uint64_t *)&hw_mgr_intf, &iommu_hdl);
+	if (rc) {
+		if (rc != -EPROBE_DEFER)
+			CAM_ERR(CAM_JPEG, "Can not initialize JPEG HWmanager %d", rc);
+		goto err;
+	}
+
 	g_jpeg_dev.sd.internal_ops = &cam_jpeg_subdev_internal_ops;
 	rc = cam_subdev_probe(&g_jpeg_dev.sd, pdev, CAM_JPEG_DEV_NAME,
 		CAM_JPEG_DEVICE_TYPE);
@@ -129,13 +136,6 @@ static int cam_jpeg_dev_probe(struct platform_device *pdev)
 		goto err;
 	}
 	node = (struct cam_node *)g_jpeg_dev.sd.token;
-
-	rc = cam_jpeg_hw_mgr_init(pdev->dev.of_node,
-		(uint64_t *)&hw_mgr_intf, &iommu_hdl);
-	if (rc) {
-		CAM_ERR(CAM_JPEG, "Can not initialize JPEG HWmanager %d", rc);
-		goto unregister;
-	}
 
 	for (i = 0; i < CAM_JPEG_CTX_MAX; i++) {
 		rc = cam_jpeg_context_init(&g_jpeg_dev.ctx_jpeg[i],

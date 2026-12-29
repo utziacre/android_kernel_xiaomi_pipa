@@ -13,7 +13,27 @@
 #include <linux/of.h>
 #include <linux/module.h>
 #include <linux/kernel.h>
-#include <linux/leds-qpnp-flash.h>
+
+#ifndef ENABLE_REGULATOR
+#define ENABLE_REGULATOR		BIT(0)
+#define DISABLE_REGULATOR		BIT(1)
+#define QUERY_MAX_AVAIL_CURRENT		BIT(2)
+#define QUERY_MAX_CURRENT		BIT(2)
+#endif
+
+static inline int qpnp_flash_led_prepare(struct led_trigger *trig, int options,
+					 int *max_current)
+{
+	if ((options & QUERY_MAX_AVAIL_CURRENT) && max_current)
+		*max_current = 1000;
+	return 0;
+}
+
+static inline int wled_flash_led_prepare(struct led_trigger *trig, int options,
+					 int *max_current)
+{
+	return qpnp_flash_led_prepare(trig, options, max_current);
+}
 #include <media/v4l2-subdev.h>
 #include <media/v4l2-ioctl.h>
 #include <media/v4l2-event.h>

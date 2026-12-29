@@ -10,14 +10,10 @@
 #include <linux/iommu.h>
 #include <linux/slab.h>
 #include <linux/dma-mapping.h>
-#include <linux/msm_dma_iommu_mapping.h>
 #include <linux/workqueue.h>
 #include <linux/genalloc.h>
 #include <linux/debugfs.h>
-#include <linux/dma-iommu.h>
 
-#include <soc/qcom/scm.h>
-#include <soc/qcom/secure_buffer.h>
 #include <media/cam_req_mgr.h>
 #include "cam_smmu_api.h"
 #include "cam_debug_util.h"
@@ -200,6 +196,8 @@ struct cam_dma_buff_info {
 
 struct cam_sec_buff_info {
 	struct dma_buf *buf;
+	struct dma_buf_attachment *attach;
+	struct sg_table *table;
 	enum dma_data_direction dir;
 	int ref_count;
 	dma_addr_t paddr;
@@ -802,18 +800,17 @@ static int cam_smmu_create_iommu_handle(int idx)
 
 static int cam_smmu_attach_device(int idx)
 {
-	int rc;
 	struct cam_context_bank_info *cb = &iommu_cb_set.cb_info[idx];
 
-	/* attach the mapping to device */
-	rc = iommu_attach_device(cb->domain, cb->dev);
-	if (rc < 0) {
-		CAM_ERR(CAM_SMMU, "Error: ARM IOMMU attach failed. ret = %d",
-			rc);
-		rc = -ENODEV;
+	if (!cb->domain) {
+		cb->domain = iommu_get_domain_for_dev(cb->dev);
+		if (!cb->domain) {
+			CAM_ERR(CAM_SMMU, "Error: ARM IOMMU domain unavailable");
+			return -ENODEV;
+		}
 	}
 
-	return rc;
+	return 0;
 }
 
 static int cam_smmu_create_add_handle_in_table(char *name,
@@ -823,7 +820,13 @@ static int cam_smmu_create_add_handle_in_table(char *name,
 	int handle;
 
 	/* create handle and add in the iommu hardware table */
+	if (!iommu_cb_set.cb_num ||
+	    iommu_cb_set.cb_init_count < iommu_cb_set.cb_num)
+		return -EPROBE_DEFER;
+
 	for (i = 0; i < iommu_cb_set.cb_num; i++) {
+		if (!iommu_cb_set.cb_info[i].name)
+			continue;
 		if (!strcmp(iommu_cb_set.cb_info[i].name, name)) {
 			mutex_lock(&iommu_cb_set.cb_info[i].lock);
 			if (iommu_cb_set.cb_info[i].handle != HANDLE_INIT) {
@@ -1137,13 +1140,11 @@ static int cam_smmu_attach(int idx)
 static int cam_smmu_detach_device(int idx)
 {
 	int rc = 0;
-	struct cam_context_bank_info *cb = &iommu_cb_set.cb_info[idx];
 
-	/* detach the mapping to device if not already detached */
+	/* Keep the default DMA-IOMMU domain attached; track logical state. */
 	if (iommu_cb_set.cb_info[idx].state == CAM_SMMU_DETACH) {
 		rc = -EALREADY;
 	} else if (iommu_cb_set.cb_info[idx].state == CAM_SMMU_ATTACH) {
-		iommu_detach_device(cb->domain, cb->dev);
 		iommu_cb_set.cb_info[idx].state = CAM_SMMU_DETACH;
 	}
 
@@ -1293,7 +1294,8 @@ int cam_smmu_alloc_firmware(int32_t smmu_hdl,
 		firmware_start,
 		icp_fw.fw_dma_hdl,
 		firmware_len,
-		IOMMU_READ|IOMMU_WRITE|IOMMU_PRIV);
+		IOMMU_READ|IOMMU_WRITE|IOMMU_PRIV,
+		GFP_KERNEL);
 
 	if (rc) {
 		CAM_ERR(CAM_SMMU, "Failed to map FW into IOMMU");
@@ -1439,7 +1441,8 @@ int cam_smmu_alloc_qdss(int32_t smmu_hdl,
 		qdss_start,
 		qdss_phy_addr,
 		qdss_len,
-		IOMMU_READ|IOMMU_WRITE);
+		IOMMU_READ|IOMMU_WRITE,
+		GFP_KERNEL);
 
 	if (rc) {
 		CAM_ERR(CAM_SMMU, "Failed to map QDSS into IOMMU");
@@ -1694,6 +1697,7 @@ int cam_smmu_reserve_sec_heap(int32_t smmu_hdl,
 		goto err_out;
 	}
 
+	get_dma_buf(buf);
 	secheap_buf = &iommu_cb_set.cb_info[idx].secheap_buf;
 	secheap_buf->buf = buf;
 	secheap_buf->attach = dma_buf_attach(secheap_buf->buf,
@@ -1704,7 +1708,7 @@ int cam_smmu_reserve_sec_heap(int32_t smmu_hdl,
 		goto err_put;
 	}
 
-	secheap_buf->table = dma_buf_map_attachment(secheap_buf->attach,
+	secheap_buf->table = dma_buf_map_attachment_unlocked(secheap_buf->attach,
 		DMA_BIDIRECTIONAL);
 	if (IS_ERR_OR_NULL(secheap_buf->table)) {
 		rc = PTR_ERR(secheap_buf->table);
@@ -1717,8 +1721,9 @@ int cam_smmu_reserve_sec_heap(int32_t smmu_hdl,
 	size = iommu_map_sg(iommu_cb_set.cb_info[idx].domain,
 		sec_heap_iova,
 		secheap_buf->table->sgl,
-		secheap_buf->table->nents,
-		IOMMU_READ | IOMMU_WRITE);
+		secheap_buf->table->orig_nents,
+		IOMMU_READ | IOMMU_WRITE,
+		GFP_KERNEL);
 	if (size != sec_heap_iova_len) {
 		CAM_ERR(CAM_SMMU, "IOMMU mapping failed");
 		goto err_unmap_sg;
@@ -1732,7 +1737,7 @@ int cam_smmu_reserve_sec_heap(int32_t smmu_hdl,
 	return rc;
 
 err_unmap_sg:
-	dma_buf_unmap_attachment(secheap_buf->attach,
+	dma_buf_unmap_attachment_unlocked(secheap_buf->attach,
 		secheap_buf->table,
 		DMA_BIDIRECTIONAL);
 err_detach:
@@ -1787,7 +1792,7 @@ int cam_smmu_release_sec_heap(int32_t smmu_hdl)
 			sec_heap_iova_len);
 	}
 
-	dma_buf_unmap_attachment(secheap_buf->attach,
+	dma_buf_unmap_attachment_unlocked(secheap_buf->attach,
 		secheap_buf->table, DMA_BIDIRECTIONAL);
 	dma_buf_detach(secheap_buf->buf, secheap_buf->attach);
 	dma_buf_put(secheap_buf->buf);
@@ -1836,7 +1841,7 @@ static int cam_smmu_map_buffer_validate(struct dma_buf *buf,
 	}
 
 	if (region_id == CAM_SMMU_REGION_SHARED) {
-		table = dma_buf_map_attachment(attach, dma_dir);
+		table = dma_buf_map_attachment_unlocked(attach, dma_dir);
 		if (IS_ERR_OR_NULL(table)) {
 			rc = PTR_ERR(table);
 			CAM_ERR(CAM_SMMU, "Error: dma map attachment failed");
@@ -1849,25 +1854,30 @@ static int cam_smmu_map_buffer_validate(struct dma_buf *buf,
 			goto err_unmap_sg;
 		}
 
-		rc = cam_smmu_alloc_iova(*len_ptr,
+		rc = cam_smmu_alloc_iova(buf->size,
 			iommu_cb_set.cb_info[idx].handle,
 			&iova);
 
 		if (rc < 0) {
 			CAM_ERR(CAM_SMMU,
 				"IOVA alloc failed for shared memory, size=%zu, idx=%d, handle=%d",
-				*len_ptr, idx,
+				buf->size, idx,
 				iommu_cb_set.cb_info[idx].handle);
 			goto err_unmap_sg;
 		}
 
-		size = iommu_map_sg(domain, iova, table->sgl, table->nents,
-				IOMMU_READ | IOMMU_WRITE);
+		size = iommu_map_sg(domain, iova, table->sgl,
+				table->orig_nents,
+				IOMMU_READ | IOMMU_WRITE, GFP_KERNEL);
 
-		if (size < 0) {
-			CAM_ERR(CAM_SMMU, "IOMMU mapping failed");
+		if (size != buf->size) {
+			CAM_ERR(CAM_SMMU,
+				"IOMMU mapping failed: mapped=%zu expected=%zu",
+				size, buf->size);
+			if (size)
+				iommu_unmap(domain, iova, size);
 			rc = cam_smmu_free_iova(iova,
-				size, iommu_cb_set.cb_info[idx].handle);
+				buf->size, iommu_cb_set.cb_info[idx].handle);
 			if (rc)
 				CAM_ERR(CAM_SMMU, "IOVA free failed");
 			rc = -ENOMEM;
@@ -1881,10 +1891,7 @@ static int cam_smmu_map_buffer_validate(struct dma_buf *buf,
 		}
 		iommu_cb_set.cb_info[idx].shared_mapping_size += *len_ptr;
 	} else if (region_id == CAM_SMMU_REGION_IO) {
-		if (!dis_delayed_unmap)
-			attach->dma_map_attrs |= DMA_ATTR_DELAYED_UNMAP;
-
-		table = dma_buf_map_attachment(attach, dma_dir);
+		table = dma_buf_map_attachment_unlocked(attach, dma_dir);
 		if (IS_ERR_OR_NULL(table)) {
 			rc = PTR_ERR(table);
 			CAM_ERR(CAM_SMMU,
@@ -1968,7 +1975,7 @@ err_alloc:
 			*len_ptr);
 	}
 err_unmap_sg:
-	dma_buf_unmap_attachment(attach, table, dma_dir);
+	dma_buf_unmap_attachment_unlocked(attach, table, dma_dir);
 err_detach:
 	dma_buf_detach(buf, attach);
 err_put:
@@ -2102,7 +2109,7 @@ static int cam_smmu_unmap_buf_and_remove_from_list(
 		iommu_cb_set.cb_info[idx].io_mapping_size -= mapping_info->len;
 	}
 
-	dma_buf_unmap_attachment(mapping_info->attach,
+	dma_buf_unmap_attachment_unlocked(mapping_info->attach,
 		mapping_info->table, mapping_info->dir);
 	dma_buf_detach(mapping_info->buf, mapping_info->attach);
 	dma_buf_put(mapping_info->buf);
@@ -2211,7 +2218,7 @@ int cam_smmu_get_handle(char *identifier, int *handle_ptr)
 
 	/* create and put handle in the table */
 	ret = cam_smmu_create_add_handle_in_table(identifier, handle_ptr);
-	if (ret < 0)
+	if (ret < 0 && ret != -EPROBE_DEFER)
 		CAM_ERR(CAM_SMMU, "Error: %s get handle fail", identifier);
 
 	return ret;
@@ -2327,8 +2334,9 @@ static int cam_smmu_alloc_scratch_buffer_add_to_list(int idx,
 	if (iommu_map_sg(domain,
 		iova,
 		table->sgl,
-		table->nents,
-		iommu_dir) != virt_len) {
+		table->orig_nents,
+		iommu_dir,
+		GFP_KERNEL) != virt_len) {
 		CAM_ERR(CAM_SMMU, "iommu_map_sg() failed");
 		goto err_iommu_map;
 	}
@@ -2617,7 +2625,7 @@ static int cam_smmu_map_stage2_buffer_and_add_to_list(int idx, int ion_fd,
 
 	attach->dma_map_attrs |= DMA_ATTR_SKIP_CPU_SYNC;
 
-	table = dma_buf_map_attachment(attach, dma_dir);
+	table = dma_buf_map_attachment_unlocked(attach, dma_dir);
 	if (IS_ERR_OR_NULL(table)) {
 		CAM_ERR(CAM_SMMU, "Error: dma buf map attachment failed");
 		rc = PTR_ERR(table);
@@ -2641,6 +2649,8 @@ static int cam_smmu_map_stage2_buffer_and_add_to_list(int idx, int ion_fd,
 	mapping_info->dir = dma_dir;
 	mapping_info->ref_count = 1;
 	mapping_info->buf = dmabuf;
+	mapping_info->attach = attach;
+	mapping_info->table = table;
 
 	CAM_DBG(CAM_SMMU, "idx=%d, ion_fd=%d, dev=%pK, paddr=%pK, len=%u",
 			idx, ion_fd,
@@ -2653,7 +2663,7 @@ static int cam_smmu_map_stage2_buffer_and_add_to_list(int idx, int ion_fd,
 	return 0;
 
 err_unmap_sg:
-	dma_buf_unmap_attachment(attach, table, dma_dir);
+	dma_buf_unmap_attachment_unlocked(attach, table, dma_dir);
 err_detach:
 	dma_buf_detach(dmabuf, attach);
 err_put:
@@ -2745,6 +2755,11 @@ static int cam_smmu_secure_unmap_buf_and_remove_from_list(
 		CAM_ERR(CAM_SMMU, "Error: List doesn't exist");
 		return -EINVAL;
 	}
+	if (mapping_info->attach && mapping_info->table)
+		dma_buf_unmap_attachment_unlocked(mapping_info->attach,
+			mapping_info->table, mapping_info->dir);
+	if (mapping_info->buf && mapping_info->attach)
+		dma_buf_detach(mapping_info->buf, mapping_info->attach);
 	dma_buf_put(mapping_info->buf);
 	list_del_init(&mapping_info->list);
 
@@ -3421,18 +3436,13 @@ static int cam_smmu_setup_cb(struct cam_context_bank_info *cb,
 	/* create a virtual mapping */
 	if (cb->io_support) {
 		cb->domain = iommu_get_domain_for_dev(dev);
-		if (IS_ERR(cb->domain)) {
+		if (IS_ERR_OR_NULL(cb->domain)) {
 			CAM_ERR(CAM_SMMU, "Error: create domain Failed");
 			rc = -ENODEV;
 			goto end;
 		}
 
-		iommu_dma_enable_best_fit_algo(dev);
-
-		if (cb->discard_iova_start)
-			iommu_dma_reserve_iova(dev, cb->discard_iova_start,
-				cb->discard_iova_len);
-
+		dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
 		cb->state = CAM_SMMU_ATTACH;
 	} else {
 		CAM_ERR(CAM_SMMU, "Context bank does not have IO region");
@@ -3839,23 +3849,15 @@ static int cam_smmu_create_debug_fs(void)
 		return -ENOMEM;
 	}
 
-	if (!debugfs_create_bool("cb_dump_enable",
+	debugfs_create_bool("cb_dump_enable",
 		0644,
 		iommu_cb_set.dentry,
-		&iommu_cb_set.cb_dump_enable)) {
-		CAM_ERR(CAM_SMMU,
-			"failed to create dump_enable_debug");
-		goto err;
-	}
+		&iommu_cb_set.cb_dump_enable);
 
-	if (!debugfs_create_bool("map_profile_enable",
+	debugfs_create_bool("map_profile_enable",
 		0644,
 		iommu_cb_set.dentry,
-		&iommu_cb_set.map_profile_enable)) {
-		CAM_ERR(CAM_SMMU,
-			"failed to create map_profile_enable");
-		goto err;
-	}
+		&iommu_cb_set.map_profile_enable);
 
 	return 0;
 err:
@@ -3895,6 +3897,7 @@ static int cam_smmu_probe(struct platform_device *pdev)
 	}
 
 	if (of_device_is_compatible(dev->of_node, "qcom,msm-cam-smmu-fw-dev")) {
+		dma_coerce_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(36));
 		icp_fw.fw_dev = &pdev->dev;
 		icp_fw.fw_kva = NULL;
 		icp_fw.fw_dma_hdl = 0;
@@ -3916,7 +3919,7 @@ static int cam_smmu_probe(struct platform_device *pdev)
 	return rc;
 }
 
-static int cam_smmu_remove(struct platform_device *pdev)
+static void cam_smmu_remove(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 
@@ -3932,7 +3935,6 @@ static int cam_smmu_remove(struct platform_device *pdev)
 
 	debugfs_remove_recursive(iommu_cb_set.dentry);
 	iommu_cb_set.dentry = NULL;
-	return 0;
 }
 
 static struct platform_driver cam_smmu_driver = {

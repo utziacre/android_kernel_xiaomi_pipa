@@ -11,7 +11,6 @@
 #include <linux/types.h>
 #include <linux/rwsem.h>
 
-#include <mm/slab.h>
 
 #include <media/v4l2-fh.h>
 #include <media/v4l2-device.h>
@@ -48,7 +47,7 @@ static int cam_media_device_setup(struct device *dev)
 
 	media_device_init(g_dev.v4l2_dev->mdev);
 	g_dev.v4l2_dev->mdev->dev = dev;
-	strlcpy(g_dev.v4l2_dev->mdev->model, CAM_REQ_MGR_VNODE_NAME,
+	strscpy(g_dev.v4l2_dev->mdev->model, CAM_REQ_MGR_VNODE_NAME,
 		sizeof(g_dev.v4l2_dev->mdev->model));
 
 	rc = media_device_register(g_dev.v4l2_dev->mdev);
@@ -611,14 +610,15 @@ static int cam_video_device_setup(void)
 
 	g_dev.video->v4l2_dev = g_dev.v4l2_dev;
 
-	strlcpy(g_dev.video->name, "cam-req-mgr",
+	strscpy(g_dev.video->name, "cam-req-mgr",
 		sizeof(g_dev.video->name));
 	g_dev.video->release = video_device_release;
 	g_dev.video->fops = &g_cam_fops;
 	g_dev.video->ioctl_ops = &g_cam_ioctl_ops;
 	g_dev.video->minor = -1;
-	g_dev.video->vfl_type = VFL_TYPE_GRABBER;
-	rc = video_register_device(g_dev.video, VFL_TYPE_GRABBER, -1);
+	g_dev.video->vfl_type = VFL_TYPE_VIDEO;
+	g_dev.video->device_caps = V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING;
+	rc = video_register_device(g_dev.video, VFL_TYPE_VIDEO, -1);
 	if (rc)
 		goto v4l2_fail;
 
@@ -725,19 +725,10 @@ int cam_register_subdev(struct cam_subdev *csd)
 	}
 
 	mutex_lock(&g_dev.dev_lock);
-	if ((g_dev.subdev_nodes_created) &&
-		(csd->sd_flags & V4L2_SUBDEV_FL_HAS_DEVNODE)) {
-		CAM_ERR(CAM_CRM,
-			"dynamic node is not allowed, name: %s, type :%d",
-			csd->name, csd->ent_function);
-		rc = -EINVAL;
-		goto reg_fail;
-	}
-
 	sd = &csd->sd;
 	v4l2_subdev_init(sd, csd->ops);
 	sd->internal_ops = csd->internal_ops;
-	snprintf(sd->name, V4L2_SUBDEV_NAME_SIZE, "%s", csd->name);
+	snprintf(sd->name, sizeof(sd->name), "%s", csd->name);
 	v4l2_set_subdevdata(sd, csd->token);
 
 	sd->flags = csd->sd_flags;
@@ -749,6 +740,17 @@ int cam_register_subdev(struct cam_subdev *csd)
 	if (rc) {
 		CAM_ERR(CAM_CRM, "register subdev failed");
 		goto reg_fail;
+	}
+	if (g_dev.subdev_nodes_created &&
+	    (csd->sd_flags & V4L2_SUBDEV_FL_HAS_DEVNODE)) {
+		rc = v4l2_device_register_subdev_nodes(g_dev.v4l2_dev);
+		if (rc) {
+			CAM_ERR(CAM_CRM, "deferred subdev node register failed: %d", rc);
+			v4l2_device_unregister_subdev(sd);
+			goto reg_fail;
+		}
+		if (sd->devnode)
+			sd->entity.name = video_device_node_name(sd->devnode);
 	}
 	g_dev.count++;
 
@@ -774,7 +776,7 @@ int cam_unregister_subdev(struct cam_subdev *csd)
 }
 EXPORT_SYMBOL(cam_unregister_subdev);
 
-static int cam_req_mgr_remove(struct platform_device *pdev)
+static void cam_req_mgr_remove(struct platform_device *pdev)
 {
 	cam_req_mgr_core_device_deinit();
 	cam_req_mgr_util_deinit();
@@ -784,8 +786,6 @@ static int cam_req_mgr_remove(struct platform_device *pdev)
 	mutex_destroy(&g_dev.dev_lock);
 	g_dev.state = false;
 	g_dev.subdev_nodes_created = false;
-
-	return 0;
 }
 
 static int cam_req_mgr_probe(struct platform_device *pdev)
@@ -833,8 +833,7 @@ static int cam_req_mgr_probe(struct platform_device *pdev)
 			CAM_ERR(CAM_CRM,
 				"Failed to create kmem_cache for crm_timer");
 		else
-			CAM_DBG(CAM_CRM, "Name : %s",
-				g_cam_req_mgr_timer_cachep->name);
+			CAM_DBG(CAM_CRM, "Name : crm_timer");
 	}
 
 	return rc;
@@ -856,7 +855,7 @@ static const struct of_device_id cam_req_mgr_dt_match[] = {
 	{.compatible = "qcom,cam-req-mgr"},
 	{}
 };
-MODULE_DEVICE_TABLE(of, cam_dt_match);
+MODULE_DEVICE_TABLE(of, cam_req_mgr_dt_match);
 
 static struct platform_driver cam_req_mgr_driver = {
 	.probe = cam_req_mgr_probe,
@@ -924,7 +923,7 @@ static void __exit cam_req_mgr_exit(void)
 }
 
 module_init(cam_req_mgr_init);
-late_initcall(cam_req_mgr_late_init);
+late_initcall_sync(cam_req_mgr_late_init);
 module_exit(cam_req_mgr_exit);
 MODULE_DESCRIPTION("Camera Request Manager");
 MODULE_LICENSE("GPL v2");

@@ -88,7 +88,8 @@ int cam_vfe_probe(struct platform_device *pdev)
 	rc = cam_vfe_init_soc_resources(&vfe_hw->soc_info, cam_vfe_irq,
 		vfe_hw);
 	if (rc < 0) {
-		CAM_ERR(CAM_ISP, "Failed to init soc rc=%d", rc);
+		if (rc != -EPROBE_DEFER)
+			CAM_ERR(CAM_ISP, "Failed to init soc rc=%d", rc);
 		goto free_core_info;
 	}
 
@@ -120,6 +121,7 @@ deinit_soc:
 free_core_info:
 	kfree(vfe_hw->core_info);
 free_vfe_hw:
+	platform_set_drvdata(pdev, NULL);
 	kfree(vfe_hw);
 free_vfe_hw_intf:
 	kfree(vfe_hw_intf);
@@ -127,7 +129,7 @@ end:
 	return rc;
 }
 
-int cam_vfe_remove(struct platform_device *pdev)
+void cam_vfe_remove(struct platform_device *pdev)
 {
 	struct cam_hw_info                *vfe_hw = NULL;
 	struct cam_hw_intf                *vfe_hw_intf = NULL;
@@ -137,7 +139,7 @@ int cam_vfe_remove(struct platform_device *pdev)
 	vfe_hw_intf = platform_get_drvdata(pdev);
 	if (!vfe_hw_intf) {
 		CAM_ERR(CAM_ISP, "Error! No data in pdev");
-		return -EINVAL;
+		return;
 	}
 
 	CAM_DBG(CAM_ISP, "type %d index %d",
@@ -179,7 +181,6 @@ deinit_soc:
 free_vfe_hw_intf:
 	kfree(vfe_hw_intf);
 
-	return rc;
 }
 
 int cam_vfe_hw_init(struct cam_hw_intf **vfe_hw, uint32_t hw_idx)

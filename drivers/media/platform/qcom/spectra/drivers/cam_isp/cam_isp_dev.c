@@ -94,7 +94,7 @@ static const struct v4l2_subdev_internal_ops cam_isp_subdev_internal_ops = {
 	.open = cam_isp_subdev_open,
 };
 
-static int cam_isp_dev_remove(struct platform_device *pdev)
+static void cam_isp_dev_remove(struct platform_device *pdev)
 {
 	int rc = 0;
 	int i;
@@ -112,7 +112,6 @@ static int cam_isp_dev_remove(struct platform_device *pdev)
 		CAM_ERR(CAM_ISP, "Unregister failed");
 
 	memset(&g_isp_dev, 0, sizeof(g_isp_dev));
-	return 0;
 }
 
 static int cam_isp_dev_probe(struct platform_device *pdev)
@@ -123,8 +122,16 @@ static int cam_isp_dev_probe(struct platform_device *pdev)
 	struct cam_node               *node;
 	int iommu_hdl = -1;
 
+	memset(&hw_mgr_intf, 0, sizeof(hw_mgr_intf));
+	rc = cam_isp_hw_mgr_init(pdev->dev.of_node, &hw_mgr_intf, &iommu_hdl);
+	if (rc != 0) {
+		if (rc != -EPROBE_DEFER)
+			CAM_ERR(CAM_ISP, "Can not initialized ISP HW manager!");
+		goto err;
+	}
+
 	g_isp_dev.sd.internal_ops = &cam_isp_subdev_internal_ops;
-	/* Initialize the v4l2 subdevice first. (create cam_node) */
+	/* Initialize the v4l2 subdevice after HW manager is ready. */
 	rc = cam_subdev_probe(&g_isp_dev.sd, pdev, CAM_ISP_DEV_NAME,
 		CAM_IFE_DEVICE_TYPE);
 	if (rc) {
@@ -132,13 +139,6 @@ static int cam_isp_dev_probe(struct platform_device *pdev)
 		goto err;
 	}
 	node = (struct cam_node *) g_isp_dev.sd.token;
-
-	memset(&hw_mgr_intf, 0, sizeof(hw_mgr_intf));
-	rc = cam_isp_hw_mgr_init(pdev->dev.of_node, &hw_mgr_intf, &iommu_hdl);
-	if (rc != 0) {
-		CAM_ERR(CAM_ISP, "Can not initialized ISP HW manager!");
-		goto unregister;
-	}
 
 	for (i = 0; i < CAM_CTX_MAX; i++) {
 		rc = cam_isp_context_init(&g_isp_dev.ctx_isp[i],
@@ -168,7 +168,7 @@ static int cam_isp_dev_probe(struct platform_device *pdev)
 
 	return 0;
 unregister:
-	rc = cam_subdev_remove(&g_isp_dev.sd);
+	cam_subdev_remove(&g_isp_dev.sd);
 err:
 	return rc;
 }

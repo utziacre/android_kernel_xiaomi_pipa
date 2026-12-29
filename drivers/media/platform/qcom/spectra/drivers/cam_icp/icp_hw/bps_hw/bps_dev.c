@@ -24,7 +24,6 @@ static struct cam_bps_device_hw_info cam_bps_hw_info = {
 	.pwr_status = 0x58,
 	.reserved = 0,
 };
-EXPORT_SYMBOL(cam_bps_hw_info);
 
 static char bps_dev_name[8];
 
@@ -157,6 +156,8 @@ int cam_bps_probe(struct platform_device *pdev)
 	rc = cam_bps_register_cpas(&bps_dev->soc_info,
 			core_info, bps_dev_intf->hw_idx);
 	if (rc < 0) {
+		cam_soc_util_release_platform_resource(&bps_dev->soc_info);
+		platform_set_drvdata(pdev, NULL);
 		kfree(bps_dev->core_info);
 		kfree(bps_dev);
 		kfree(bps_dev_intf);

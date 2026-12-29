@@ -416,17 +416,39 @@ static int cam_cci_platform_probe(struct platform_device *pdev)
 	soc_info->dev = &pdev->dev;
 	soc_info->dev_name = pdev->name;
 
+	rc = of_property_read_u32(pdev->dev.of_node, "cell-index",
+		&soc_info->index);
+	if (rc < 0) {
+		CAM_ERR(CAM_CCI, "Failed to read cell-index: %d", rc);
+		goto cci_no_resource;
+	}
+
+	cpas_parms.cam_cpas_client_cb = NULL;
+	cpas_parms.cell_index = soc_info->index;
+	cpas_parms.dev = &pdev->dev;
+	cpas_parms.userdata = new_cci_dev;
+	strscpy(cpas_parms.identifier, "cci", CAM_HW_IDENTIFIER_LENGTH);
+	rc = cam_cpas_register_client(&cpas_parms);
+	if (rc) {
+		if (rc != -EPROBE_DEFER)
+			CAM_ERR(CAM_CCI, "CPAS registration failed: %d", rc);
+		goto cci_no_resource;
+	}
+	CAM_DBG(CAM_CCI, "CPAS registration successful handle=%d",
+		cpas_parms.client_handle);
+	new_cci_dev->cpas_handle = cpas_parms.client_handle;
+
 	rc = cam_cci_parse_dt_info(pdev, new_cci_dev);
 	if (rc < 0) {
 		CAM_ERR(CAM_CCI, "Resource get Failed: %d", rc);
-		goto cci_no_resource;
+		goto cci_unregister_cpas;
 	}
 
 	new_cci_dev->v4l2_dev_str.internal_ops =
 		&cci_subdev_intern_ops;
 	new_cci_dev->v4l2_dev_str.ops =
 		&cci_subdev_ops;
-	strlcpy(new_cci_dev->device_name, CAMX_CCI_DEV_NAME,
+	strscpy(new_cci_dev->device_name, CAMX_CCI_DEV_NAME,
 		sizeof(new_cci_dev->device_name));
 	new_cci_dev->v4l2_dev_str.name =
 		new_cci_dev->device_name;
@@ -439,7 +461,7 @@ static int cam_cci_platform_probe(struct platform_device *pdev)
 	rc = cam_register_subdev(&(new_cci_dev->v4l2_dev_str));
 	if (rc < 0) {
 		CAM_ERR(CAM_CCI, "Fail with cam_register_subdev");
-		goto cci_no_resource;
+		goto cci_release_soc;
 	}
 
 	platform_set_drvdata(pdev, &(new_cci_dev->v4l2_dev_str.sd));
@@ -447,7 +469,8 @@ static int cam_cci_platform_probe(struct platform_device *pdev)
 	if (soc_info->index >= MAX_CCI) {
 		CAM_ERR(CAM_CCI, "Invalid index: %d max supported:%d",
 			soc_info->index, MAX_CCI-1);
-		goto cci_no_resource;
+		rc = -EINVAL;
+		goto cci_unregister_subdev;
 	}
 
 	g_cci_subdev[soc_info->index] = &new_cci_dev->v4l2_dev_str.sd;
@@ -461,30 +484,21 @@ static int cam_cci_platform_probe(struct platform_device *pdev)
 		cam_cci_subdev_fops_compat_ioctl;
 #endif
 
-	cpas_parms.cam_cpas_client_cb = NULL;
-	cpas_parms.cell_index = soc_info->index;
-	cpas_parms.dev = &pdev->dev;
-	cpas_parms.userdata = new_cci_dev;
-	strlcpy(cpas_parms.identifier, "cci", CAM_HW_IDENTIFIER_LENGTH);
-	rc = cam_cpas_register_client(&cpas_parms);
-	if (rc) {
-		CAM_ERR(CAM_CCI, "CPAS registration failed");
-		goto cci_unregister_subdev;
-	}
-	CAM_DBG(CAM_CCI, "CPAS registration successful handle=%d",
-		cpas_parms.client_handle);
-	new_cci_dev->cpas_handle = cpas_parms.client_handle;
-
 	return rc;
 
 cci_unregister_subdev:
+	platform_set_drvdata(pdev, NULL);
 	cam_unregister_subdev(&(new_cci_dev->v4l2_dev_str));
+cci_release_soc:
+	cam_cci_soc_remove(pdev, new_cci_dev);
+cci_unregister_cpas:
+	cam_cpas_unregister_client(new_cci_dev->cpas_handle);
 cci_no_resource:
 	kfree(new_cci_dev);
 	return rc;
 }
 
-static int cam_cci_device_remove(struct platform_device *pdev)
+static void cam_cci_device_remove(struct platform_device *pdev)
 {
 	struct v4l2_subdev *subdev = platform_get_drvdata(pdev);
 	struct cci_device *cci_dev =
@@ -493,7 +507,6 @@ static int cam_cci_device_remove(struct platform_device *pdev)
 	cam_cpas_unregister_client(cci_dev->cpas_handle);
 	cam_cci_soc_remove(pdev, cci_dev);
 	devm_kfree(&pdev->dev, cci_dev);
-	return 0;
 }
 
 static const struct of_device_id cam_cci_dt_match[] = {

@@ -7,19 +7,22 @@
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
+#include <linux/pinctrl/consumer.h>
 #include <linux/slab.h>
 #include <linux/gpio.h>
+#include "cam_soc_util.h"
 #include "cam_debug_util.h"
 #include "cam_res_mgr_api.h"
 #include "cam_res_mgr_private.h"
 
 static struct cam_res_mgr *cam_res;
+static DEFINE_MUTEX(cam_flash_res_lock);
+static LIST_HEAD(cam_flash_res_list);
 
 static void cam_res_mgr_free_res(void)
 {
 	struct cam_dev_res *dev_res, *dev_temp;
 	struct cam_gpio_res *gpio_res, *gpio_temp;
-	struct cam_flash_res *flash_res, *flash_temp;
 
 	if (!cam_res)
 		return;
@@ -37,14 +40,6 @@ static void cam_res_mgr_free_res(void)
 	}
 	mutex_unlock(&cam_res->gpio_res_lock);
 
-	mutex_lock(&cam_res->flash_res_lock);
-	list_for_each_entry_safe(flash_res, flash_temp,
-		&cam_res->flash_res_list, list) {
-		list_del_init(&flash_res->list);
-		kfree(flash_res);
-	}
-	mutex_unlock(&cam_res->flash_res_lock);
-
 	mutex_lock(&cam_res->clk_res_lock);
 	cam_res->shared_clk_ref_count = 0;
 	mutex_unlock(&cam_res->clk_res_lock);
@@ -55,76 +50,65 @@ void cam_res_mgr_led_trigger_register(const char *name, struct led_trigger **tp)
 	bool found = false;
 	struct cam_flash_res *flash_res;
 
-	if (!cam_res) {
-		/*
-		 * If this driver not probed, then just register the
-		 * led trigger.
-		 */
-		led_trigger_register_simple(name, tp);
+	if (!name || !tp)
 		return;
-	}
 
-	mutex_lock(&cam_res->flash_res_lock);
-	list_for_each_entry(flash_res, &cam_res->flash_res_list, list) {
+	mutex_lock(&cam_flash_res_lock);
+	list_for_each_entry(flash_res, &cam_flash_res_list, list) {
 		if (!strcmp(flash_res->name, name)) {
 			found = true;
+			flash_res->ref_count++;
+			*tp = flash_res->trigger;
 			break;
 		}
 	}
-	mutex_unlock(&cam_res->flash_res_lock);
 
-	if (found) {
-		*tp = flash_res->trigger;
-	} else {
+	if (!found) {
 		flash_res = kzalloc(sizeof(struct cam_flash_res), GFP_KERNEL);
 		if (!flash_res) {
 			CAM_ERR(CAM_RES,
 				"Failed to malloc memory for flash_res:%s",
 				name);
 			*tp = NULL;
+			mutex_unlock(&cam_flash_res_lock);
 			return;
 		}
 
 		led_trigger_register_simple(name, tp);
+		if (!*tp) {
+			kfree(flash_res);
+			mutex_unlock(&cam_flash_res_lock);
+			return;
+		}
 		INIT_LIST_HEAD(&flash_res->list);
 		flash_res->trigger = *tp;
 		flash_res->name = name;
-
-		mutex_lock(&cam_res->flash_res_lock);
-		list_add_tail(&flash_res->list, &cam_res->flash_res_list);
-		mutex_unlock(&cam_res->flash_res_lock);
+		flash_res->ref_count = 1;
+		list_add_tail(&flash_res->list, &cam_flash_res_list);
 	}
+	mutex_unlock(&cam_flash_res_lock);
 }
 EXPORT_SYMBOL(cam_res_mgr_led_trigger_register);
 
 void cam_res_mgr_led_trigger_unregister(struct led_trigger *tp)
 {
-	bool found = false;
 	struct cam_flash_res *flash_res;
 
-	if (!cam_res) {
-		/*
-		 * If this driver not probed, then just unregister the
-		 * led trigger.
-		 */
-		led_trigger_unregister_simple(tp);
+	if (!tp)
 		return;
-	}
 
-	mutex_lock(&cam_res->flash_res_lock);
-	list_for_each_entry(flash_res, &cam_res->flash_res_list, list) {
+	mutex_lock(&cam_flash_res_lock);
+	list_for_each_entry(flash_res, &cam_flash_res_list, list) {
 		if (flash_res->trigger == tp) {
-			found = true;
+			if (--flash_res->ref_count <= 0) {
+				led_trigger_unregister_simple(tp);
+				list_del_init(&flash_res->list);
+				kfree(flash_res);
+			}
 			break;
 		}
 	}
-
-	if (found) {
-		led_trigger_unregister_simple(tp);
-		list_del_init(&flash_res->list);
-		kfree(flash_res);
-	}
-	mutex_unlock(&cam_res->flash_res_lock);
+	mutex_unlock(&cam_flash_res_lock);
 }
 EXPORT_SYMBOL(cam_res_mgr_led_trigger_unregister);
 
@@ -134,23 +118,17 @@ void cam_res_mgr_led_trigger_event(struct led_trigger *trig,
 	bool found = false;
 	struct cam_flash_res *flash_res;
 
-	if (!cam_res) {
-		/*
-		 * If this driver not probed, then just trigger
-		 * the led event.
-		 */
-		led_trigger_event(trig, brightness);
+	if (!trig)
 		return;
-	}
 
-	mutex_lock(&cam_res->flash_res_lock);
-	list_for_each_entry(flash_res, &cam_res->flash_res_list, list) {
+	mutex_lock(&cam_flash_res_lock);
+	list_for_each_entry(flash_res, &cam_flash_res_list, list) {
 		if (flash_res->trigger == trig) {
 			found = true;
 			break;
 		}
 	}
-	mutex_unlock(&cam_res->flash_res_lock);
+	mutex_unlock(&cam_flash_res_lock);
 
 	if (found)
 		led_trigger_event(trig, brightness);
@@ -536,7 +514,7 @@ static void cam_res_mgr_gpio_free(struct device *dev, uint gpio)
 }
 
 void cam_res_mgr_gpio_free_arry(struct device *dev,
-		const struct gpio *array, size_t num)
+		const struct cam_gpio *array, size_t num)
 {
 	while (num--)
 		cam_res_mgr_gpio_free(dev, (array[num]).gpio);
@@ -695,7 +673,7 @@ static int cam_res_mgr_probe(struct platform_device *pdev)
 	return 0;
 }
 
-static int cam_res_mgr_remove(struct platform_device *pdev)
+static void cam_res_mgr_remove(struct platform_device *pdev)
 {
 	if (cam_res) {
 		cam_res_mgr_free_res();
@@ -703,7 +681,6 @@ static int cam_res_mgr_remove(struct platform_device *pdev)
 		cam_res = NULL;
 	}
 
-	return 0;
 }
 
 static const struct of_device_id cam_res_mgr_dt_match[] = {

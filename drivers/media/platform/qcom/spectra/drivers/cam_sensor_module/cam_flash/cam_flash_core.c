@@ -56,8 +56,13 @@ static int cam_flash_prepare(struct cam_flash_ctrl *flash_ctrl,
 		flash_ctrl->soc_info.soc_private;
 
 	if (!(flash_ctrl->switch_trigger)) {
-		CAM_ERR(CAM_FLASH, "Invalid argument");
-		return -EINVAL;
+		if (!flash_ctrl->flash_num_sources &&
+			!flash_ctrl->torch_num_sources) {
+			CAM_ERR(CAM_FLASH, "Invalid argument");
+			return -EINVAL;
+		}
+		flash_ctrl->is_regulator_enabled = regulator_enable;
+		return 0;
 	}
 
 	if (soc_private->is_wled_flash) {
@@ -229,7 +234,8 @@ int cam_flash_pmic_gpio_power_ops(
 		return rc;
 	}
 
-	if (!(fctrl->switch_trigger)) {
+	if (!(fctrl->switch_trigger) &&
+		!fctrl->flash_num_sources && !fctrl->torch_num_sources) {
 		CAM_ERR(CAM_FLASH, "Invalid argument");
 		return -EINVAL;
 	}
@@ -569,6 +575,8 @@ static int cam_flash_ops(struct cam_flash_ctrl *flash_ctrl,
 
 int cam_flash_off(struct cam_flash_ctrl *flash_ctrl)
 {
+	int i;
+
 	if (!flash_ctrl) {
 		CAM_ERR(CAM_FLASH, "Flash control Null");
 		return -EINVAL;
@@ -577,6 +585,16 @@ int cam_flash_off(struct cam_flash_ctrl *flash_ctrl)
 	if (flash_ctrl->switch_trigger)
 		cam_res_mgr_led_trigger_event(flash_ctrl->switch_trigger,
 			(enum led_brightness)LED_SWITCH_OFF);
+
+	for (i = 0; i < flash_ctrl->torch_num_sources; i++)
+		if (flash_ctrl->torch_trigger[i])
+			cam_res_mgr_led_trigger_event(
+				flash_ctrl->torch_trigger[i], LED_OFF);
+
+	for (i = 0; i < flash_ctrl->flash_num_sources; i++)
+		if (flash_ctrl->flash_trigger[i])
+			cam_res_mgr_led_trigger_event(
+				flash_ctrl->flash_trigger[i], LED_OFF);
 
 	/* Turn Off Gpio Flash */
 	if (flash_ctrl->soc_info.gpio_data)
@@ -598,7 +616,10 @@ static int cam_flash_low(
 	}
 
 	for (i = 0; i < flash_ctrl->flash_num_sources; i++)
-		if (flash_ctrl->flash_trigger[i])
+		if (flash_ctrl->flash_trigger[i] &&
+			(i >= flash_ctrl->torch_num_sources ||
+			flash_ctrl->flash_trigger[i] !=
+			flash_ctrl->torch_trigger[i]))
 			cam_res_mgr_led_trigger_event(
 				flash_ctrl->flash_trigger[i],
 				LED_OFF);
@@ -623,7 +644,10 @@ static int cam_flash_high(
 	}
 
 	for (i = 0; i < flash_ctrl->torch_num_sources; i++)
-		if (flash_ctrl->torch_trigger[i])
+		if (flash_ctrl->torch_trigger[i] &&
+			(i >= flash_ctrl->flash_num_sources ||
+			flash_ctrl->torch_trigger[i] !=
+			flash_ctrl->flash_trigger[i]))
 			cam_res_mgr_led_trigger_event(
 				flash_ctrl->torch_trigger[i],
 				LED_OFF);
@@ -1950,7 +1974,7 @@ int cam_flash_pmic_gpio_pkt_parser(
 int cam_flash_publish_dev_info(struct cam_req_mgr_device_info *info)
 {
 	info->dev_id = CAM_REQ_MGR_DEVICE_FLASH;
-	strlcpy(info->name, CAM_FLASH_NAME, sizeof(info->name));
+	strscpy(info->name, CAM_FLASH_NAME, sizeof(info->name));
 	info->p_delay = CAM_FLASH_PIPELINE_DELAY;
 	info->trigger = CAM_TRIGGER_POINT_SOF;
 	return 0;

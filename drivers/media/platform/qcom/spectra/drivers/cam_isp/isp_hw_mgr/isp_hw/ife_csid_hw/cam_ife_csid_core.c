@@ -3472,7 +3472,7 @@ static int cam_ife_csid_get_time_stamp(
 	 * this enables uniform timestamp comparision between cameras
 	 */
 	if (qtime_to_boottime == 0) {
-		get_monotonic_boottime64(&ts);
+		ktime_get_boottime_ts64(&ts);
 		qtime_to_boottime =
 			(int64_t)((ts.tv_sec * 1000000000) + ts.tv_nsec) -
 			(int64_t)time_stamp->time_stamp_val;

@@ -182,12 +182,14 @@ int cam_a5_probe(struct platform_device *pdev)
 	return 0;
 
 cpas_reg_failed:
+	cam_soc_util_release_platform_resource(&a5_dev->soc_info);
 init_soc_failure:
 match_err:
 	kfree(a5_dev->core_info);
 core_info_alloc_failure:
 	kfree(a5_dev);
 a5_dev_alloc_failure:
+	platform_set_drvdata(pdev, NULL);
 	kfree(a5_dev_intf);
 
 	return rc;

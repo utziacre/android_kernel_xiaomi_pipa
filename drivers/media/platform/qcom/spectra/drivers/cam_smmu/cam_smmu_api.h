@@ -6,16 +6,12 @@
 #ifndef _CAM_SMMU_API_H_
 #define _CAM_SMMU_API_H_
 
-#include <linux/dma-direction.h>
-#include <linux/module.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-direction.h>
-#include <linux/of_platform.h>
 #include <linux/iommu.h>
-#include <linux/random.h>
-#include <linux/spinlock_types.h>
-#include <linux/mutex.h>
-#include <linux/msm_ion.h>
+#include <linux/of.h>
+#include <linux/platform_device.h>
+#include <linux/scatterlist.h>
 
 /*Enum for possible CAM SMMU operations */
 enum cam_smmu_ops_param {

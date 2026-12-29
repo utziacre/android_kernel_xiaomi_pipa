@@ -1460,9 +1460,9 @@ static int cam_jpeg_init_devices(struct device_node *of_node,
 		child_dev_intf = (struct cam_hw_intf *)platform_get_drvdata(
 			child_pdev);
 		if (!child_dev_intf) {
-			CAM_ERR(CAM_JPEG, "no child device");
+			CAM_DBG(CAM_JPEG, "deferring for child device %s", name);
 			of_node_put(child_node);
-			rc = -ENODEV;
+			rc = -EPROBE_DEFER;
 			goto compat_hw_name_failed;
 		}
 		CAM_DBG(CAM_JPEG, "child_intf %pK type %d id %d",
@@ -1727,9 +1727,10 @@ int cam_jpeg_hw_mgr_init(struct device_node *of_node, uint64_t *hw_mgr_hdl,
 
 	rc = cam_cdm_get_iommu_handle("jpegenc", &cdm_handles);
 	if (rc) {
-		CAM_ERR(CAM_JPEG, "acquire cdm iommu handle Fail  %d", rc);
+		CAM_DBG(CAM_JPEG, "deferring for cdm iommu handle %d", rc);
 		g_jpeg_hw_mgr.cdm_iommu_hdl = -1;
 		g_jpeg_hw_mgr.cdm_iommu_hdl_secure = -1;
+		rc = -EPROBE_DEFER;
 		goto cdm_iommu_failed;
 	}
 	g_jpeg_hw_mgr.cdm_iommu_hdl = cdm_handles.non_secure;

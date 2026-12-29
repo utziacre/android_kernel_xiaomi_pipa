@@ -5,6 +5,7 @@
  */
 
 #include <linux/kernel.h>
+#include <linux/vmalloc.h>
 #include "cam_sensor_util.h"
 #include "cam_mem_mgr.h"
 #include "cam_res_mgr_api.h"
@@ -1076,7 +1077,7 @@ int cam_sensor_util_request_gpio_table(
 	uint8_t size = 0;
 	struct cam_soc_gpio_data *gpio_conf =
 			soc_info->gpio_data;
-	struct gpio *gpio_tbl = NULL;
+	struct cam_gpio *gpio_tbl = NULL;
 
 	if (!gpio_conf) {
 		CAM_INFO(CAM_SENSOR, "No GPIO data");
@@ -1855,6 +1856,10 @@ int cam_sensor_core_power_up(struct cam_sensor_power_ctrl_t *ctrl,
 		return -EINVAL;
 	}
 
+	rc = cam_soc_util_power_domains_enable(soc_info);
+	if (rc)
+		return rc;
+
 	if (soc_info->use_shared_clk)
 		cam_res_mgr_shared_clk_config(true);
 
@@ -2186,6 +2191,7 @@ power_up_failed:
 	ctrl->cam_pinctrl_status = 0;
 
 	cam_sensor_util_request_gpio_table(soc_info, 0);
+	cam_soc_util_power_domains_disable(soc_info);
 
 	return rc;
 }
@@ -2369,6 +2375,7 @@ int cam_sensor_util_power_down(struct cam_sensor_power_ctrl_t *ctrl,
 	ctrl->cam_pinctrl_status = 0;
 
 	cam_sensor_util_request_gpio_table(soc_info, 0);
+	cam_soc_util_power_domains_disable(soc_info);
 
 	return 0;
 }

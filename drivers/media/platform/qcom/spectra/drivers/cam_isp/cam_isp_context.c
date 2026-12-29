@@ -5221,7 +5221,7 @@ static int __cam_isp_ctx_get_dev_info_in_acquired(struct cam_context *ctx,
 	int rc = 0;
 
 	dev_info->dev_hdl = ctx->dev_hdl;
-	strlcpy(dev_info->name, CAM_ISP_DEV_NAME, sizeof(dev_info->name));
+	strscpy(dev_info->name, CAM_ISP_DEV_NAME, sizeof(dev_info->name));
 	dev_info->dev_id = CAM_REQ_MGR_DEVICE_IFE;
 	dev_info->p_delay = 1;
 	dev_info->trigger = CAM_TRIGGER_POINT_SOF;
@@ -5893,13 +5893,10 @@ static int cam_isp_context_debug_register(void)
 		return -ENOMEM;
 	}
 
-	if (!debugfs_create_u32("enable_state_monitor_dump",
+	debugfs_create_u32("enable_state_monitor_dump",
 		0644,
 		isp_ctx_debug.dentry,
-		&isp_ctx_debug.enable_state_monitor_dump)) {
-		CAM_ERR(CAM_ISP, "failed to create enable_state_monitor_dump");
-		goto err;
-	}
+		&isp_ctx_debug.enable_state_monitor_dump);
 
 	return 0;
 

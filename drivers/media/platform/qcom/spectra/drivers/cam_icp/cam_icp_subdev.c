@@ -158,29 +158,30 @@ static int cam_icp_probe(struct platform_device *pdev)
 		return -EINVAL;
 	}
 
+	hw_mgr_intf = kzalloc(sizeof(*hw_mgr_intf), GFP_KERNEL);
+	if (!hw_mgr_intf) {
+		rc = -ENOMEM;
+		goto probe_fail;
+	}
+
+	rc = cam_icp_hw_mgr_init(pdev->dev.of_node, (uint64_t *)hw_mgr_intf,
+		&iommu_hdl);
+	if (rc) {
+		if (rc != -EPROBE_DEFER)
+			CAM_ERR(CAM_ICP, "ICP HW manager init failed: %d", rc);
+		goto hw_init_fail;
+	}
+
 	g_icp_dev.sd.pdev = pdev;
 	g_icp_dev.sd.internal_ops = &cam_icp_subdev_internal_ops;
 	rc = cam_subdev_probe(&g_icp_dev.sd, pdev, CAM_ICP_DEV_NAME,
 		CAM_ICP_DEVICE_TYPE);
 	if (rc) {
 		CAM_ERR(CAM_ICP, "ICP cam_subdev_probe failed");
-		goto probe_fail;
+		goto hw_init_fail;
 	}
 
 	node = (struct cam_node *) g_icp_dev.sd.token;
-
-	hw_mgr_intf = kzalloc(sizeof(*hw_mgr_intf), GFP_KERNEL);
-	if (!hw_mgr_intf) {
-		rc = -EINVAL;
-		goto hw_alloc_fail;
-	}
-
-	rc = cam_icp_hw_mgr_init(pdev->dev.of_node, (uint64_t *)hw_mgr_intf,
-		&iommu_hdl);
-	if (rc) {
-		CAM_ERR(CAM_ICP, "ICP HW manager init failed: %d", rc);
-		goto hw_init_fail;
-	}
 
 	for (i = 0; i < CAM_ICP_CTX_MAX; i++) {
 		g_icp_dev.ctx_icp[i].base = &g_icp_dev.ctx[i];
@@ -212,15 +213,14 @@ static int cam_icp_probe(struct platform_device *pdev)
 ctx_fail:
 	for (--i; i >= 0; i--)
 		cam_icp_context_deinit(&g_icp_dev.ctx_icp[i]);
+	cam_subdev_remove(&g_icp_dev.sd);
 hw_init_fail:
 	kfree(hw_mgr_intf);
-hw_alloc_fail:
-	cam_subdev_remove(&g_icp_dev.sd);
 probe_fail:
 	return rc;
 }
 
-static int cam_icp_remove(struct platform_device *pdev)
+static void cam_icp_remove(struct platform_device *pdev)
 {
 	int i;
 	struct v4l2_subdev *sd;
@@ -228,19 +228,19 @@ static int cam_icp_remove(struct platform_device *pdev)
 
 	if (!pdev) {
 		CAM_ERR(CAM_ICP, "pdev is NULL");
-		return -ENODEV;
+		return;
 	}
 
 	sd = platform_get_drvdata(pdev);
 	if (!sd) {
 		CAM_ERR(CAM_ICP, "V4l2 subdev is NULL");
-		return -ENODEV;
+		return;
 	}
 
 	subdev = v4l2_get_subdevdata(sd);
 	if (!subdev) {
 		CAM_ERR(CAM_ICP, "cam subdev is NULL");
-		return -ENODEV;
+		return;
 	}
 
 	for (i = 0; i < CAM_ICP_CTX_MAX; i++)
@@ -249,7 +249,6 @@ static int cam_icp_remove(struct platform_device *pdev)
 	cam_subdev_remove(&g_icp_dev.sd);
 	mutex_destroy(&g_icp_dev.icp_lock);
 
-	return 0;
 }
 
 static struct platform_driver cam_icp_driver = {

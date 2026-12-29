@@ -6,8 +6,8 @@
 #include <linux/delay.h>
 #include <linux/timer.h>
 #include <linux/slab.h>
+#include <linux/firmware/qcom/qcom_scm.h>
 
-#include <soc/qcom/scm.h>
 
 #include "cam_cpas_hw_intf.h"
 #include "cam_cpas_hw.h"
@@ -611,9 +611,9 @@ static int cam_cpastop_poweron(struct cam_hw_info *cpas_hw)
 	}
 
 	if (errata_wa->enable) {
-		reg_val = scm_io_read(errata_wa->data.reg_info.offset);
+		qcom_scm_io_readl(errata_wa->data.reg_info.offset, &reg_val);
 		reg_val |= errata_wa->data.reg_info.value;
-		scm_io_write(errata_wa->data.reg_info.offset, reg_val);
+		qcom_scm_io_writel(errata_wa->data.reg_info.offset, reg_val);
 	}
 
 	return 0;

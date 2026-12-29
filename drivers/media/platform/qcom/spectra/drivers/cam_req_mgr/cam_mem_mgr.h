@@ -9,6 +9,7 @@
 
 #include <linux/mutex.h>
 #include <linux/dma-buf.h>
+#include <linux/iosys-map.h>
 #include <media/cam_req_mgr.h>
 #include "cam_mem_mgr_api.h"
 
@@ -61,6 +62,7 @@ struct cam_mem_buf_queue {
 	uint32_t flags;
 	uint64_t vaddr;
 	uintptr_t kmdvaddr;
+	struct iosys_map kmap;
 	bool active;
 	bool is_imported;
 	struct kref krefcount;

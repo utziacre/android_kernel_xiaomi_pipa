@@ -130,10 +130,12 @@ struct cam_cpas_client {
  * @name: Name of the bus client
  *
  */
+struct icc_path;
+
 struct cam_cpas_bus_client {
 	int src;
 	int dst;
-	struct msm_bus_scale_pdata *pdata;
+	struct icc_path *icc_path;
 	uint32_t client_id;
 	int num_usecases;
 	int num_paths;

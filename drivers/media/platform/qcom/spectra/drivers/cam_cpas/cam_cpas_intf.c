@@ -114,8 +114,8 @@ int cam_cpas_is_feature_supported(uint32_t flag)
 	uint32_t feature_mask;
 
 	if (!CAM_CPAS_INTF_INITIALIZED()) {
-		CAM_ERR(CAM_CPAS, "cpas intf not initialized");
-		return -ENODEV;
+		CAM_DBG(CAM_CPAS, "cpas intf not initialized, deferring");
+		return -EPROBE_DEFER;
 	}
 
 	cpas_hw = (struct cam_hw_info *) g_cpas_intf->hw_intf->hw_priv;
@@ -137,8 +137,8 @@ int cam_cpas_get_cpas_hw_version(uint32_t *hw_version)
 	struct cam_hw_info *cpas_hw = NULL;
 
 	if (!CAM_CPAS_INTF_INITIALIZED()) {
-		CAM_ERR(CAM_CPAS, "cpas intf not initialized");
-		return -ENODEV;
+		CAM_DBG(CAM_CPAS, "cpas intf not initialized, deferring");
+		return -EPROBE_DEFER;
 	}
 
 	if (!hw_version) {
@@ -183,8 +183,8 @@ int cam_cpas_get_hw_info(uint32_t *camera_family,
 	uint32_t *cam_caps)
 {
 	if (!CAM_CPAS_INTF_INITIALIZED()) {
-		CAM_ERR(CAM_CPAS, "cpas intf not initialized");
-		return -ENODEV;
+		CAM_DBG(CAM_CPAS, "cpas intf not initialized, deferring");
+		return -EPROBE_DEFER;
 	}
 
 	if (!camera_family || !camera_version || !cpas_version || !cam_caps) {
@@ -467,8 +467,8 @@ int cam_cpas_register_client(
 	int rc;
 
 	if (!CAM_CPAS_INTF_INITIALIZED()) {
-		CAM_ERR(CAM_CPAS, "cpas intf not initialized");
-		return -ENODEV;
+		CAM_DBG(CAM_CPAS, "cpas intf not initialized, deferring");
+		return -EPROBE_DEFER;
 	}
 
 	if (g_cpas_intf->hw_intf->hw_ops.process_cmd) {
@@ -745,11 +745,11 @@ error_destroy_mem:
 	return rc;
 }
 
-static int cam_cpas_dev_remove(struct platform_device *dev)
+static void cam_cpas_dev_remove(struct platform_device *dev)
 {
 	if (!CAM_CPAS_INTF_INITIALIZED()) {
 		CAM_ERR(CAM_CPAS, "cpas intf not initialized");
-		return -ENODEV;
+		return;
 	}
 
 	mutex_lock(&g_cpas_intf->intf_lock);
@@ -761,7 +761,6 @@ static int cam_cpas_dev_remove(struct platform_device *dev)
 	kfree(g_cpas_intf);
 	g_cpas_intf = NULL;
 
-	return 0;
 }
 
 static const struct of_device_id cam_cpas_dt_match[] = {

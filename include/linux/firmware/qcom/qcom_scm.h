@@ -115,10 +115,17 @@ int qcom_scm_ocmem_lock(enum qcom_scm_ocmem_client id, u32 offset, u32 size,
 			u32 mode);
 int qcom_scm_ocmem_unlock(enum qcom_scm_ocmem_client id, u32 offset, u32 size);
 
+#define QCOM_SCM_ICE_STORAGE_UFS	10
+
 bool qcom_scm_ice_available(void);
 int qcom_scm_ice_invalidate_key(u32 index);
 int qcom_scm_ice_set_key(u32 index, const u8 *key, u32 key_size,
 			 enum qcom_scm_ice_cipher cipher, u32 data_unit_size);
+bool qcom_scm_has_legacy_wrapped_key_support(void);
+int qcom_scm_ice_invalidate_key_ce_type(u32 index, u32 storage_type);
+int qcom_scm_ice_set_key_ce_type(u32 index, const u8 *key, u32 key_size,
+				 enum qcom_scm_ice_cipher cipher,
+				 u32 data_unit_size, u32 storage_type);
 bool qcom_scm_has_wrapped_key_support(void);
 int qcom_scm_derive_sw_secret(const u8 *eph_key, size_t eph_key_size,
 			      u8 *sw_secret, size_t sw_secret_size);
@@ -162,10 +169,24 @@ bool qcom_scm_lmh_dcvsh_available(void);
 
 int qcom_scm_gpu_init_regs(u32 gpu_req);
 
+bool qcom_scm_dcvs_core_available(void);
+bool qcom_scm_dcvs_ca_available(void);
+int qcom_scm_dcvs_reset(void);
+int qcom_scm_dcvs_update_v2(int level, s64 total_time, s64 busy_time);
+int qcom_scm_dcvs_update_ca_v2(int level, s64 total_time, s64 busy_time,
+			       int ctxt_count);
+int qcom_scm_dcvs_init_v2(phys_addr_t addr, size_t size, unsigned int *version);
+int qcom_scm_dcvs_init_ca_v2(phys_addr_t addr, size_t size);
+
 int qcom_scm_shm_bridge_create(u64 pfn_and_ns_perm_flags,
 			       u64 ipfn_and_s_perm_flags, u64 size_and_flags,
 			       u64 ns_vmids, u64 *handle);
 int qcom_scm_shm_bridge_delete(u64 handle);
+int qcom_scm_enable_shm_bridge(void);
+
+int qcom_scm_raw_call(u32 smc_id, u32 arginfo, const u64 args[10], u64 ret[3]);
+bool qcom_scm_is_call_available_svc(u32 svc_id, u32 cmd_id);
+int qcom_scm_get_feat_version(u32 feat_id);
 
 #ifdef CONFIG_QCOM_QSEECOM
 

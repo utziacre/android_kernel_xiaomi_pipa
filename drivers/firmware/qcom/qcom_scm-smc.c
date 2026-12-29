@@ -13,6 +13,10 @@
 #include <linux/firmware/qcom/qcom_tzmem.h>
 #include <linux/arm-smccc.h>
 #include <linux/dma-mapping.h>
+#include <linux/of.h>
+#if IS_ENABLED(CONFIG_QTEE_SHM_BRIDGE)
+#include <linux/qtee_shmbridge.h>
+#endif
 
 #include "qcom_scm.h"
 
@@ -166,8 +170,17 @@ int __scm_smc_call(struct device *dev, const struct qcom_scm_desc *desc,
 	u32 smccc_call_type = atomic ? ARM_SMCCC_FAST_CALL : ARM_SMCCC_STD_CALL;
 	u32 qcom_smccc_convention = (qcom_convention == SMC_CONVENTION_ARM_32) ?
 				    ARM_SMCCC_SMC_32 : ARM_SMCCC_SMC_64;
-	struct arm_smccc_res smc_res;
+	struct arm_smccc_res smc_res = {};
 	struct arm_smccc_args smc = {0};
+#if IS_ENABLED(CONFIG_QTEE_SHM_BRIDGE)
+	struct qtee_shm qsee_shm = {};
+	bool qsee_bridge;
+
+	qsee_bridge = !atomic &&
+		((desc->owner == 48 && desc->svc == 0) ||
+		 (desc->owner == ARM_SMCCC_OWNER_SIP && desc->svc == 0x10)) &&
+		of_machine_is_compatible("xiaomi,pipa");
+#endif
 
 	smc.args[0] = ARM_SMCCC_CALL_VAL(
 		smccc_call_type,
@@ -181,14 +194,28 @@ int __scm_smc_call(struct device *dev, const struct qcom_scm_desc *desc,
 	if (unlikely(arglen > SCM_SMC_N_REG_ARGS)) {
 		struct qcom_tzmem_pool *mempool = qcom_scm_get_tzmem_pool();
 
-		if (!mempool)
-			return -EINVAL;
+#if IS_ENABLED(CONFIG_QTEE_SHM_BRIDGE)
+		if (qsee_bridge) {
+			if (!qtee_shmbridge_is_enabled())
+				return -ENODEV;
 
-		args_virt = qcom_tzmem_alloc(mempool,
-					     SCM_SMC_N_EXT_ARGS * sizeof(u64),
-					     flag);
-		if (!args_virt)
-			return -ENOMEM;
+			ret = qtee_shmbridge_allocate_shm(
+				SCM_SMC_N_EXT_ARGS * sizeof(u64), &qsee_shm);
+			if (ret)
+				return ret;
+			args_virt = qsee_shm.vaddr;
+		} else
+#endif
+		{
+			if (!mempool)
+				return -EINVAL;
+
+			args_virt = qcom_tzmem_alloc(mempool,
+						     SCM_SMC_N_EXT_ARGS * sizeof(u64),
+						     flag);
+			if (!args_virt)
+				return -ENOMEM;
+		}
 
 		if (qcom_smccc_convention == ARM_SMCCC_SMC_32) {
 			__le32 *args = args_virt;
@@ -204,13 +231,25 @@ int __scm_smc_call(struct device *dev, const struct qcom_scm_desc *desc,
 						      SCM_SMC_FIRST_EXT_IDX]);
 		}
 
-		smc.args[SCM_SMC_LAST_REG_IDX] = qcom_tzmem_to_phys(args_virt);
+#if IS_ENABLED(CONFIG_QTEE_SHM_BRIDGE)
+		if (qsee_bridge) {
+			qtee_shmbridge_flush_shm_buf(&qsee_shm);
+			smc.args[SCM_SMC_LAST_REG_IDX] = qsee_shm.paddr;
+			/* Owned by QTEE SHM bridge, not qcom_tzmem cleanup. */
+			args_virt = NULL;
+		} else
+#endif
+			smc.args[SCM_SMC_LAST_REG_IDX] = qcom_tzmem_to_phys(args_virt);
 	}
 
 	ret = __scm_smc_do(dev, &smc, &smc_res, atomic);
 
 	trace_scm_smc_done(ret, smc.args[0], &smc_res);
 
+#if IS_ENABLED(CONFIG_QTEE_SHM_BRIDGE)
+	if (qsee_shm.vaddr)
+		qtee_shmbridge_free_shm(&qsee_shm);
+#endif
 	if (ret)
 		return ret;
 

@@ -113,6 +113,7 @@ int qcom_scm_shm_bridge_enable(struct device *scm_dev);
 
 #define QCOM_SCM_SVC_INFO		0x06
 #define QCOM_SCM_INFO_IS_CALL_AVAIL	0x01
+#define QCOM_SCM_INFO_GET_FEAT_VERSION	0x03
 
 #define QCOM_SCM_SVC_MP				0x0c
 #define QCOM_SCM_MP_RESTORE_SEC_CFG		0x02
@@ -126,6 +127,15 @@ int qcom_scm_shm_bridge_enable(struct device *scm_dev);
 #define QCOM_SCM_MP_SHM_BRIDGE_DELETE		0x1d
 #define QCOM_SCM_MP_SHM_BRIDGE_CREATE		0x1e
 
+#define QCOM_SCM_SVC_DCVS			0x0d
+#define QCOM_SCM_DCVS_RESET_64			0x07
+#define QCOM_SCM_DCVS_UPDATE_64			0x08
+#define QCOM_SCM_DCVS_INIT_64			0x09
+#define QCOM_SCM_DCVS_V2_UPDATE_64		0x0a
+#define QCOM_SCM_DCVS_V2_INIT_64		0x0b
+#define QCOM_SCM_DCVS_V2_INIT_CA_64		0x0c
+#define QCOM_SCM_DCVS_V2_UPDATE_CA_64		0x0d
+
 #define QCOM_SCM_SVC_OCMEM		0x0f
 #define QCOM_SCM_OCMEM_LOCK_CMD		0x01
 #define QCOM_SCM_OCMEM_UNLOCK_CMD	0x02
@@ -133,6 +143,8 @@ int qcom_scm_shm_bridge_enable(struct device *scm_dev);
 #define QCOM_SCM_SVC_ES			0x10	/* Enterprise Security */
 #define QCOM_SCM_ES_INVALIDATE_ICE_KEY	0x03
 #define QCOM_SCM_ES_CONFIG_SET_ICE_KEY	0x04
+#define QCOM_SCM_ES_CONFIG_SET_ICE_KEY_CE_TYPE	0x05
+#define QCOM_SCM_ES_INVALIDATE_ICE_KEY_CE_TYPE	0x06
 #define QCOM_SCM_ES_DERIVE_SW_SECRET	0x07
 #define QCOM_SCM_ES_GENERATE_ICE_KEY	0x08
 #define QCOM_SCM_ES_PREPARE_ICE_KEY	0x09

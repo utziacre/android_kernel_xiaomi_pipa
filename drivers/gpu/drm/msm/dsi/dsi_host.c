@@ -646,6 +646,10 @@ static unsigned long dsi_get_pclk_rate(const struct drm_display_mode *mode,
 	 */
 	if (is_bonded_dsi)
 		pclk_rate /= 2;
+	if (dsc && is_bonded_dsi &&
+	    of_machine_is_compatible("xiaomi,pipa") &&
+	    mode->hdisplay == 1800 && mode->vdisplay == 2880)
+		pclk_rate = 167838720;
 
 	return pclk_rate;
 }
@@ -943,6 +947,7 @@ static void dsi_update_dsc_timing(struct msm_dsi_host *msm_host, bool is_cmd_mod
 	struct drm_dsc_config *dsc = msm_host->dsc;
 	u32 reg, reg_ctrl, reg_ctrl2;
 	u32 slice_per_intf, total_bytes_per_intf;
+	u32 slice_per_pkt;
 	u32 pkt_per_line;
 	u32 eol_byte_num;
 	u32 bytes_per_pkt;
@@ -951,12 +956,16 @@ static void dsi_update_dsc_timing(struct msm_dsi_host *msm_host, bool is_cmd_mod
 	 * compress mode registers
 	 */
 	slice_per_intf = dsc->slice_count;
+	slice_per_pkt = msm_host->dsc_slice_per_pkt ?: 1;
+	if (slice_per_pkt > slice_per_intf || (slice_per_intf % slice_per_pkt))
+		slice_per_pkt = 1;
 
 	total_bytes_per_intf = dsc->slice_chunk_size * slice_per_intf;
-	bytes_per_pkt = dsc->slice_chunk_size * msm_host->dsc_slice_per_pkt;
+	bytes_per_pkt = dsc->slice_chunk_size * slice_per_pkt;
 
 	eol_byte_num = total_bytes_per_intf % 3;
-	pkt_per_line = slice_per_intf / msm_host->dsc_slice_per_pkt;
+
+	pkt_per_line = slice_per_intf / slice_per_pkt;
 
 	if (is_cmd_mode) /* packet data type */
 		reg = DSI_COMMAND_COMPRESSION_MODE_CTRL_STREAM0_DATATYPE(MIPI_DSI_DCS_LONG_WRITE);
@@ -1726,7 +1735,9 @@ static int dsi_host_attach(struct mipi_dsi_host *host,
 	msm_host->mode_flags = dsi->mode_flags;
 	if (dsi->dsc) {
 		msm_host->dsc = dsi->dsc;
-		if (dsi->mode_flags & MIPI_DSI_MODE_DSC_ALL_SLICES_IN_PKT)
+		if (dsi->dsc_slice_per_pkt)
+			msm_host->dsc_slice_per_pkt = dsi->dsc_slice_per_pkt;
+		else if (dsi->mode_flags & MIPI_DSI_MODE_DSC_ALL_SLICES_IN_PKT)
 			msm_host->dsc_slice_per_pkt = dsi->dsc->slice_count;
 		else
 			msm_host->dsc_slice_per_pkt = 1;

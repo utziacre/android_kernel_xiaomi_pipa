@@ -111,6 +111,9 @@ static void msm_disp_capture_atomic_state(struct msm_disp_state *disp_state)
 {
 	struct drm_device *ddev;
 	struct drm_modeset_acquire_ctx ctx;
+	struct drm_atomic_commit *state;
+	struct drm_crtc *crtc;
+	struct drm_plane *plane;
 
 	ktime_get_real_ts64(&disp_state->time);
 
@@ -121,8 +124,21 @@ static void msm_disp_capture_atomic_state(struct msm_disp_state *disp_state)
 	while (drm_modeset_lock_all_ctx(ddev, &ctx) != 0)
 		drm_modeset_backoff(&ctx);
 
-	disp_state->atomic_state = drm_atomic_helper_duplicate_state(ddev,
-			&ctx);
+	drm_for_each_crtc(crtc, ddev) {
+		if (!crtc->state)
+			goto unlock;
+	}
+
+	drm_for_each_plane(plane, ddev) {
+		if (!plane->state)
+			goto unlock;
+	}
+
+	state = drm_atomic_helper_duplicate_state(ddev, &ctx);
+	if (!IS_ERR(state))
+		disp_state->atomic_state = state;
+
+unlock:
 	drm_modeset_drop_locks(&ctx);
 	drm_modeset_acquire_fini(&ctx);
 }

@@ -8,6 +8,8 @@
 #include <linux/clk.h>
 #include <linux/clk-provider.h>
 #include <linux/iopoll.h>
+#include <linux/math.h>
+#include <linux/of.h>
 
 #include "dsi_phy.h"
 #include "dsi.xml.h"
@@ -344,15 +346,31 @@ static void dsi_pll_commit(struct dsi_pll_7nm *pll, struct dsi_pll_config *confi
 	       base + REG_DSI_7nm_PHY_PLL_CLOCK_INVERTERS_1);
 }
 
+static int dsi_pll_7nm_lock_status(struct dsi_pll_7nm *pll);
+static int dsi_phy_hw_v4_0_is_pll_on(struct msm_dsi_phy *phy);
+
 static int dsi_pll_7nm_vco_set_rate(struct clk_hw *hw, unsigned long rate,
 				     unsigned long parent_rate)
 {
 	struct dsi_pll_7nm *pll_7nm = to_pll_7nm(hw);
 	struct dsi_pll_config config;
+	bool was_on = pll_7nm->phy->pll_on && dsi_phy_hw_v4_0_is_pll_on(pll_7nm->phy);
+
+	/*
+	 * In bonded-DSI mode, the secondary host shares the master PLL and
+	 * requests the same byte clock rate after the master host has already
+	 * locked the PLL. Rewriting PLL calibration registers while the PLL is
+	 * active unlocks it and stalls DSI/DPU clocks.
+	 */
+	if (was_on && abs_diff((u64)rate, pll_7nm->vco_current_rate) <= 1000)
+		return 0;
 
 	dsi_pll_enable_pll_bias(pll_7nm);
 	DBG("DSI PLL%d rate=%lu, parent's=%lu", pll_7nm->phy->id, rate,
 	    parent_rate);
+
+	if (was_on)
+		writel(0, pll_7nm->phy->base + REG_DSI_7nm_PHY_CMN_PLL_CNTRL);
 
 	pll_7nm->vco_current_rate = rate;
 
@@ -367,6 +385,12 @@ static int dsi_pll_7nm_vco_set_rate(struct clk_hw *hw, unsigned long rate,
 	dsi_pll_config_hzindep_reg(pll_7nm);
 
 	dsi_pll_ssc_commit(pll_7nm, &config);
+
+	if (was_on) {
+		writel(BIT(0), pll_7nm->phy->base + REG_DSI_7nm_PHY_CMN_PLL_CNTRL);
+		wmb();
+		dsi_pll_7nm_lock_status(pll_7nm);
+	}
 
 	dsi_pll_disable_pll_bias(pll_7nm);
 	/* flush, ensure all register writes are done*/
@@ -668,9 +692,12 @@ static int dsi_7nm_pll_restore_state(struct msm_dsi_phy *phy)
 	val |= cached->pll_out_div;
 	writel(val, pll_7nm->phy->pll_base + REG_DSI_7nm_PHY_PLL_PLL_OUTDIV_RATE);
 
+	u8 bit_clk_div = cached->bit_clk_div ? cached->bit_clk_div : 1;
+	u8 pix_clk_div = cached->pix_clk_div ? cached->pix_clk_div : 1;
+
 	dsi_pll_cmn_clk_cfg0_write(pll_7nm,
-				   DSI_7nm_PHY_CMN_CLK_CFG0_DIV_CTRL_3_0(cached->bit_clk_div) |
-				   DSI_7nm_PHY_CMN_CLK_CFG0_DIV_CTRL_7_4(cached->pix_clk_div));
+				   DSI_7nm_PHY_CMN_CLK_CFG0_DIV_CTRL_3_0(bit_clk_div) |
+				   DSI_7nm_PHY_CMN_CLK_CFG0_DIV_CTRL_7_4(pix_clk_div));
 	dsi_pll_cmn_clk_cfg1_update(pll_7nm, DSI_7nm_PHY_CMN_CLK_CFG1_DSICLK_SEL__MASK,
 				    cached->pll_mux);
 
@@ -987,6 +1014,24 @@ static int dsi_7nm_phy_enable(struct msm_dsi_phy *phy,
 		return -EINVAL;
 	}
 
+	/* Xiaomi pipa M82 D-PHY timing table for ~1 GHz link. */
+	if (!phy->cphy_mode &&
+	    (phy->cfg->quirks & DSI_PHY_7NM_QUIRK_V4_1) &&
+	    of_machine_is_compatible("xiaomi,pipa") &&
+	    clk_req->bitclk_rate >= 1000000000UL &&
+	    clk_req->bitclk_rate <= 1020000000UL) {
+		timing->clk_zero = 0x22;
+		timing->clk_prepare = 0x08;
+		timing->clk_trail = 0x09;
+		timing->hs_exit = 0x19;
+		timing->hs_zero = 0x17;
+		timing->hs_prepare = 0x09;
+		timing->hs_trail = 0x09;
+		timing->hs_rqst = 0x09;
+		timing->shared_timings.clk_pre = 0x1c;
+		timing->shared_timings.clk_post = 0x0e;
+	}
+
 	if (dsi_phy_hw_v4_0_is_pll_on(phy))
 		pr_warn("PLL turned on before configuring PHY\n");
 
@@ -1100,6 +1145,7 @@ static int dsi_7nm_phy_enable(struct msm_dsi_phy *phy,
 
 	/* Assert PLL core reset */
 	writel(0x00, base + REG_DSI_7nm_PHY_CMN_PLL_CNTRL);
+	phy->pll_on = false;
 
 	/* turn off resync FIFO */
 	writel(0x00, base + REG_DSI_7nm_PHY_CMN_RBUF_CTRL);

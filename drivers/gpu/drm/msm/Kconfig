@@ -39,6 +39,14 @@ config DRM_MSM_GPU_STATE
 	depends on DRM_MSM && (DEBUG_FS || DEV_COREDUMP)
 	default y
 
+config DRM_MSM_DISPLAY_ONLY
+	bool "Disable Adreno GPU binding in MSM DRM (display/KMS only)"
+	depends on DRM_MSM && DRM_MSM_KMS
+	help
+	  Keep MSM DRM limited to display/KMS (DPU/DSI/DP) and skip
+	  registering or binding the Adreno GPU platform driver so an
+	  external GPU driver such as KGSL can own the GPU and its SMMU.
+
 config DRM_MSM_GPU_SUDO
 	bool "Enable SUDO flag on submits"
 	depends on DRM_MSM && EXPERT

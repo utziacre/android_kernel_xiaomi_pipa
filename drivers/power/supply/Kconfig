@@ -1202,4 +1202,13 @@ config MACSMC_POWER
 
 	  Say Y or M here if you have an Apple Silicon based Mac.
 
+config BATTERY_PIPA_FG_MONITOR
+	tristate "Xiaomi Pad 6 PM8150B read-only fuel gauge and SMB5 telemetry"
+	depends on MFD_SPMI_PMIC
+	depends on IIO
+	depends on QCOM_SPMI_ADC5
+	help
+	  Say Y here to enable read-only battery and USB telemetry for the
+	  PM8150B Fuel Gauge Gen4 and SMB5 charger on Xiaomi Pad 6 (pipa).
+
 endif # POWER_SUPPLY

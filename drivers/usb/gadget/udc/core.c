@@ -14,6 +14,7 @@
 #include <linux/list.h>
 #include <linux/idr.h>
 #include <linux/err.h>
+#include <linux/of.h>
 #include <linux/dma-mapping.h>
 #include <linux/sched/task_stack.h>
 #include <linux/workqueue.h>
@@ -1416,8 +1417,14 @@ int usb_add_gadget(struct usb_gadget *gadget)
 	udc->dev.class = &udc_class;
 	udc->dev.groups = usb_udc_attr_groups;
 	udc->dev.parent = gadget->dev.parent;
-	ret = dev_set_name(&udc->dev, "%s",
-			kobject_name(&gadget->dev.parent->kobj));
+	if (of_machine_is_compatible("xiaomi,pipa") &&
+	    !strcmp(kobject_name(&gadget->dev.parent->kobj), "a600000.usb")) {
+		ret = dev_set_name(&udc->dev, "a600000.dwc3");
+		pr_info("pipa-usb: UDC name a600000.dwc3\n");
+	} else {
+		ret = dev_set_name(&udc->dev, "%s",
+				kobject_name(&gadget->dev.parent->kobj));
+	}
 	if (ret)
 		goto err_put_udc;
 

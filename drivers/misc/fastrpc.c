@@ -34,6 +34,9 @@
 #define CDSP_DOMAIN_ID (3)
 #define GDSP_DOMAIN_ID (4)
 #define FASTRPC_MAX_SESSIONS	14
+
+/* Pipa SDSP exported buffers can outlive an SSR context-bank device. */
+static struct device *pipa_fastrpc_dma_dev;
 #define FASTRPC_MAX_VMIDS	16
 #define FASTRPC_ALIGN		128
 #define FASTRPC_MAX_FDLIST	16
@@ -1795,7 +1798,15 @@ static int fastrpc_dmabuf_alloc(struct fastrpc_user *fl, char __user *argp)
 	if (copy_from_user(&bp, argp, sizeof(bp)))
 		return -EFAULT;
 
-	err = fastrpc_buf_alloc(fl, fl->sctx->dev, bp.size, &buf);
+	/*
+	 * Context-bank DMA ops are torn down when SSR depopulates RPMsg
+	 * children. Keep exported SDSP buffers on a stable non-IOMMU DMA
+	 * device so delayed userspace release does not corrupt pages.
+	 */
+	if (pipa_fastrpc_dma_dev && fl->cctx->domain_id == SDSP_DOMAIN_ID)
+		err = __fastrpc_buf_alloc(fl, pipa_fastrpc_dma_dev, bp.size, &buf);
+	else
+		err = fastrpc_buf_alloc(fl, fl->sctx->dev, bp.size, &buf);
 	if (err)
 		return err;
 	exp_info.ops = &fastrpc_dma_buf_ops;
@@ -2802,20 +2813,35 @@ static int fastrpc_init(void)
 {
 	int ret;
 
+	if (of_machine_is_compatible("xiaomi,pipa")) {
+		pipa_fastrpc_dma_dev = root_device_register("pipa-fastrpc-dma");
+		if (IS_ERR(pipa_fastrpc_dma_dev))
+			return PTR_ERR(pipa_fastrpc_dma_dev);
+		ret = dma_coerce_mask_and_coherent(pipa_fastrpc_dma_dev,
+						   DMA_BIT_MASK(32));
+		if (ret)
+			goto unregister_dma;
+	}
+
 	ret = platform_driver_register(&fastrpc_cb_driver);
 	if (ret < 0) {
 		pr_err("fastrpc: failed to register cb driver\n");
-		return ret;
+		goto unregister_dma;
 	}
 
 	ret = register_rpmsg_driver(&fastrpc_driver);
 	if (ret < 0) {
 		pr_err("fastrpc: failed to register rpmsg driver\n");
 		platform_driver_unregister(&fastrpc_cb_driver);
-		return ret;
+		goto unregister_dma;
 	}
 
 	return 0;
+
+unregister_dma:
+	if (pipa_fastrpc_dma_dev)
+		root_device_unregister(pipa_fastrpc_dma_dev);
+	return ret;
 }
 module_init(fastrpc_init);
 
@@ -2823,6 +2849,8 @@ static void fastrpc_exit(void)
 {
 	platform_driver_unregister(&fastrpc_cb_driver);
 	unregister_rpmsg_driver(&fastrpc_driver);
+	if (pipa_fastrpc_dma_dev)
+		root_device_unregister(pipa_fastrpc_dma_dev);
 }
 module_exit(fastrpc_exit);
 

@@ -7,6 +7,7 @@
 #include <linux/debugfs.h>
 #include <linux/err.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/random.h>
 #include <linux/slab.h>
@@ -892,6 +893,75 @@ static void socinfo_debugfs_init(struct qcom_socinfo *qcom_socinfo,
 static void socinfo_debugfs_exit(struct qcom_socinfo *qcom_socinfo) {  }
 #endif /* CONFIG_DEBUG_FS */
 
+/* Legacy SSC registry keys, backed by the boot firmware's SMEM record. */
+static ssize_t pipa_platform_show(struct device *dev,
+				  struct device_attribute *attr, char *buf)
+{
+	static const char * const subtypes[] = {
+		"Unknown", "charm", "strange", "strange_2a", "Invalid",
+	};
+	static const char * const qrd_subtypes[] = {
+		"QRD", "SKUAA", "SKUF", "SKUAB", NULL, "SKUG", "INVALID",
+	};
+	struct socinfo *info;
+	size_t size;
+	u32 platform, subtype;
+	const char *name;
+
+	info = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_HW_SW_BUILD_ID, &size);
+	if (IS_ERR(info))
+		return PTR_ERR(info);
+	if (size < offsetofend(struct socinfo, hw_plat_subtype) ||
+	    le32_to_cpu(info->fmt) < SOCINFO_VERSION(0, 6))
+		return -ENODATA;
+
+	platform = le32_to_cpu(info->hw_plat);
+	subtype = le32_to_cpu(info->hw_plat_subtype);
+	if (!strcmp(attr->attr.name, "platform_version"))
+		return sysfs_emit(buf, "%u\n", le32_to_cpu(info->plat_ver));
+	if (!strcmp(attr->attr.name, "platform_subtype_id"))
+		return sysfs_emit(buf, "%u\n", subtype);
+	if (!strcmp(attr->attr.name, "platform_subtype")) {
+		if (platform == 11) {
+			name = subtype < ARRAY_SIZE(qrd_subtypes) ?
+				qrd_subtypes[subtype] : NULL;
+			return sysfs_emit(buf, "%s\n", name ?: "INVALID");
+		}
+		return sysfs_emit(buf, "%s\n", subtypes[min_t(u32, subtype, 4)]);
+	}
+
+	switch (platform) {
+	case 0: name = "Unknown"; break;
+	case 1: name = "Surf"; break;
+	case 8: name = "MTP"; break;
+	case 11: name = "QRD"; break;
+	case 52: name = "PIPA"; break;
+	default: return -ENODATA;
+	}
+	return sysfs_emit(buf, "%s\n", name);
+}
+
+static struct device_attribute dev_attr_hw_platform =
+	__ATTR(hw_platform, 0444, pipa_platform_show, NULL);
+static struct device_attribute dev_attr_platform_version =
+	__ATTR(platform_version, 0444, pipa_platform_show, NULL);
+static struct device_attribute dev_attr_platform_subtype =
+	__ATTR(platform_subtype, 0444, pipa_platform_show, NULL);
+static struct device_attribute dev_attr_platform_subtype_id =
+	__ATTR(platform_subtype_id, 0444, pipa_platform_show, NULL);
+
+static struct attribute *pipa_platform_attrs[] = {
+	&dev_attr_hw_platform.attr,
+	&dev_attr_platform_version.attr,
+	&dev_attr_platform_subtype.attr,
+	&dev_attr_platform_subtype_id.attr,
+	NULL,
+};
+
+static const struct attribute_group pipa_platform_group = {
+	.attrs = pipa_platform_attrs,
+};
+
 static int qcom_socinfo_probe(struct platform_device *pdev)
 {
 	struct qcom_socinfo *qs;
@@ -927,6 +997,9 @@ static int qcom_socinfo_probe(struct platform_device *pdev)
 		if (!qs->attr.serial_number)
 			return -ENOMEM;
 	}
+
+	if (of_machine_is_compatible("xiaomi,pipa"))
+		qs->attr.custom_attr_group = &pipa_platform_group;
 
 	qs->soc_dev = soc_device_register(&qs->attr);
 	if (IS_ERR(qs->soc_dev))

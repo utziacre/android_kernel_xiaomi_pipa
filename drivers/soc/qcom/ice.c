@@ -111,6 +111,7 @@ struct qcom_ice {
 	struct clk *core_clk;
 	struct clk *iface_clk;
 	bool use_hwkm;
+	bool use_legacy_wrapped_keys;
 	bool hwkm_init_complete;
 	u8 hwkm_version;
 };
@@ -183,6 +184,9 @@ static bool qcom_ice_check_supported(struct qcom_ice *ice)
 		} else {
 			dev_info(dev, "Not using HWKM. Supporting raw keys only.\n");
 		}
+	} else if (qcom_scm_has_legacy_wrapped_key_support()) {
+		dev_info(dev, "Supporting legacy TrustZone ICE wrapped keys and raw keys.\n");
+		ice->use_legacy_wrapped_keys = true;
 	} else if (qcom_ice_use_wrapped_keys) {
 		dev_warn(dev, "A supported HWKM is not present. Ignoring qcom_ice.use_wrapped_keys=1.\n");
 	} else {
@@ -404,8 +408,15 @@ int qcom_ice_program_key(struct qcom_ice *ice, unsigned int slot,
 		return -EINVAL;
 	}
 
-	if (blk_key->crypto_cfg.key_type == BLK_CRYPTO_KEY_TYPE_HW_WRAPPED)
+	if (blk_key->crypto_cfg.key_type == BLK_CRYPTO_KEY_TYPE_HW_WRAPPED) {
+		if (ice->use_legacy_wrapped_keys)
+			return qcom_scm_ice_set_key_ce_type(
+				slot, blk_key->bytes, blk_key->size,
+				QCOM_SCM_ICE_CIPHER_AES_256_XTS,
+				blk_key->crypto_cfg.data_unit_size / 512,
+				QCOM_SCM_ICE_STORAGE_UFS);
 		return qcom_ice_program_wrapped_key(ice, slot, blk_key);
+	}
 
 	if (ice->use_hwkm) {
 		dev_err_ratelimited(dev, "Got raw key when using HWKM\n");
@@ -436,6 +447,9 @@ int qcom_ice_evict_key(struct qcom_ice *ice, int slot)
 {
 	if (ice->hwkm_init_complete)
 		slot = translate_hwkm_slot(ice, slot);
+	if (ice->use_legacy_wrapped_keys)
+		return qcom_scm_ice_invalidate_key_ce_type(slot,
+							   QCOM_SCM_ICE_STORAGE_UFS);
 	return qcom_scm_ice_invalidate_key(slot);
 }
 EXPORT_SYMBOL_GPL(qcom_ice_evict_key);
@@ -452,6 +466,9 @@ enum blk_crypto_key_type qcom_ice_get_supported_key_type(struct qcom_ice *ice)
 {
 	if (ice->use_hwkm)
 		return BLK_CRYPTO_KEY_TYPE_HW_WRAPPED;
+	if (ice->use_legacy_wrapped_keys)
+		return (enum blk_crypto_key_type)(BLK_CRYPTO_KEY_TYPE_RAW |
+						  BLK_CRYPTO_KEY_TYPE_HW_WRAPPED);
 	return BLK_CRYPTO_KEY_TYPE_RAW;
 }
 EXPORT_SYMBOL_GPL(qcom_ice_get_supported_key_type);

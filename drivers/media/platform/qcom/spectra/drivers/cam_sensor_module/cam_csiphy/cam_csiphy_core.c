@@ -279,8 +279,9 @@ int32_t cam_cmd_buf_parser(struct csiphy_device *csiphy_dev,
 		return rc;
 	}
 
-	if ((len < sizeof(struct cam_csiphy_info)) ||
-		(cmd_desc->offset > (len - sizeof(struct cam_csiphy_info)))) {
+	if ((len < offsetof(struct cam_csiphy_info, mipi_flags)) ||
+		(cmd_desc->offset >
+		(len - offsetof(struct cam_csiphy_info, mipi_flags)))) {
 		CAM_ERR(CAM_CSIPHY,
 			"Not enough buffer provided for cam_cisphy_info");
 		rc = -EINVAL;
@@ -311,8 +312,12 @@ int32_t cam_cmd_buf_parser(struct csiphy_device *csiphy_dev,
 		cam_cmd_csiphy_info->data_rate;
 	csiphy_dev->csiphy_info[index].secure_mode =
 		cam_cmd_csiphy_info->secure_mode;
-	csiphy_dev->csiphy_info[index].mipi_flags =
-		cam_cmd_csiphy_info->mipi_flags;
+	if ((cmd_desc->length >= sizeof(struct cam_csiphy_info)) &&
+		(len - cmd_desc->offset >= sizeof(struct cam_csiphy_info)))
+		csiphy_dev->csiphy_info[index].mipi_flags =
+			cam_cmd_csiphy_info->mipi_flags;
+	else
+		csiphy_dev->csiphy_info[index].mipi_flags = 0;
 	csiphy_dev->csiphy_info[index].csiphy_3phase =
 		cam_cmd_csiphy_info->csiphy_3phase;
 
@@ -753,9 +758,10 @@ static int32_t cam_csiphy_external_cmd(struct csiphy_device *csiphy_dev,
 	int32_t rc = 0;
 	int32_t  index = -1;
 
+	memset(&cam_cmd_csiphy_info, 0, sizeof(cam_cmd_csiphy_info));
 	if (copy_from_user(&cam_cmd_csiphy_info,
 		u64_to_user_ptr(p_submit_cmd->packet_handle),
-		sizeof(struct cam_csiphy_info))) {
+		offsetof(struct cam_csiphy_info, mipi_flags))) {
 		CAM_ERR(CAM_CSIPHY, "failed to copy cam_csiphy_info\n");
 		rc = -EFAULT;
 	} else {

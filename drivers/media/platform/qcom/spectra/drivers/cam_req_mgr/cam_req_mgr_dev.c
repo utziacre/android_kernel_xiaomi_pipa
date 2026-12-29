@@ -198,6 +198,7 @@ static int cam_req_mgr_close(struct file *filep)
 
 	if (g_dev.open_cnt > 0) {
 		mutex_unlock(&g_dev.cam_lock);
+		cam_req_mgr_rwsem_write_op(CAM_SUBDEV_UNLOCK);
 		return 0;
 	}
 
@@ -545,15 +546,37 @@ static long cam_private_ioctl(struct file *file, void *fh,
 		break;
 	case CAM_REQ_MGR_LINK_CONTROL: {
 		struct cam_req_mgr_link_control cmd;
+		struct {
+			uint32_t ops;
+			int32_t session_hdl;
+			int32_t num_links;
+			int32_t reserved;
+			int32_t link_hdls[MAX_LINKS_PER_SESSION];
+		} legacy_cmd;
 
-		if (k_ioctl->size != sizeof(cmd))
+		memset(&cmd, 0, sizeof(cmd));
+		if (k_ioctl->size == sizeof(cmd)) {
+			if (copy_from_user(&cmd,
+				u64_to_user_ptr(k_ioctl->handle),
+				sizeof(cmd))) {
+				rc = -EFAULT;
+				break;
+			}
+		} else if (k_ioctl->size == sizeof(legacy_cmd)) {
+			if (copy_from_user(&legacy_cmd,
+				u64_to_user_ptr(k_ioctl->handle),
+				sizeof(legacy_cmd))) {
+				rc = -EFAULT;
+				break;
+			}
+			cmd.ops = legacy_cmd.ops;
+			cmd.session_hdl = legacy_cmd.session_hdl;
+			cmd.num_links = legacy_cmd.num_links;
+			cmd.reserved = legacy_cmd.reserved;
+			memcpy(cmd.link_hdls, legacy_cmd.link_hdls,
+				sizeof(cmd.link_hdls));
+		} else {
 			return -EINVAL;
-
-		if (copy_from_user(&cmd,
-			u64_to_user_ptr(k_ioctl->handle),
-			sizeof(struct cam_req_mgr_link_control))) {
-			rc = -EFAULT;
-			break;
 		}
 
 		rc = cam_req_mgr_link_control(&cmd);

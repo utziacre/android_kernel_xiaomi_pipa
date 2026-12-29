@@ -615,4 +615,11 @@ source "drivers/misc/amd-sbi/Kconfig"
 source "drivers/misc/rp1/Kconfig"
 source "drivers/misc/issei/Kconfig"
 source "drivers/misc/qseecom/Kconfig"
+
+config PIPA_WLAN_CTRL
+	bool "Xiaomi Pad 6 /dev/wlan state control shim"
+	depends on NET
+	help
+	  Exposes /dev/wlan for Android Wi-Fi HAL WIFI_DRIVER_STATE_CTRL_PARAM
+	  synchronization when using an in-kernel ath11k WLAN driver.
 endmenu

@@ -279,6 +279,30 @@ config QCOM_ICC_BWMON
 	  the fixed bandwidth votes from cpufreq (CPU nodes) thus achieve high
 	  memory throughput even with lower CPU frequencies.
 
+config QTEE_SHM_BRIDGE
+	bool "Qualcomm TEE Shared Memory Bridge"
+	depends on QCOM_SCM
+	select GENERIC_ALLOCATOR
+	help
+	  Support Qualcomm QTEE shared memory bridge allocation and registration
+	  for TrustZone clients such as QSEECOM and Adreno TZ DCVS.
+
+config QCOM_SMCINVOKE
+	bool "Qualcomm SMC Invoke (/dev/smcinvoke) driver"
+	depends on QCOM_SCM && QTEE_SHM_BRIDGE && QSEECOM
+	help
+	  Qualcomm SMC Invoke character device driver (/dev/smcinvoke) for
+	  Mink / TrustZone object invocation used by Android Keymaster,
+	  Gatekeeper, and QTEE clients.
+
+config QCOM_PIPA_SSR_COMPAT
+	tristate "Xiaomi Pad 6 legacy msm_subsys remoteproc bridge"
+	depends on QCOM_Q6V5_PAS && REMOTEPROC
+	help
+	  Exposes /sys/bus/msm_subsys and /dev/subsys_{adsp,cdsp,slpi} backed
+	  by mainline remoteproc references for legacy Qualcomm peripheral
+	  manager daemons on xiaomi,pipa.
+
 config QCOM_PBS
 	tristate "PBS trigger support for Qualcomm PMICs"
 	depends on SPMI

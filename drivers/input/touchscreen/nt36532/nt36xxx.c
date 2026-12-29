@@ -16,20 +16,20 @@
  *
  */
 #include <linux/kernel.h>
+#include <linux/init.h>
 #include <linux/module.h>
 #include <linux/interrupt.h>
 #include <linux/irq.h>
-#include <linux/gpio.h>
+#include <linux/gpio/consumer.h>
+#include <linux/pinctrl/consumer.h>
 #include <linux/proc_fs.h>
 #include <linux/input/mt.h>
-#include <linux/of_gpio.h>
 #include <linux/of_irq.h>
 #include <uapi/linux/sched/types.h>
 #include "nt36xxx.h"
 
 #if defined(CONFIG_DRM_PANEL)
 #include <drm/drm_panel.h>
-#include <drm/drm_notifier_mi.h>
 #elif defined(CONFIG_DRM_MSM)
 #include <linux/msm_drm_notify.h>
 #elif defined(CONFIG_FB)
@@ -86,8 +86,7 @@ extern void Boot_Update_Firmware(struct work_struct *work);
 static struct workqueue_struct *nvt_lockdown_wq;
 
 #if defined(CONFIG_DRM_PANEL)
-static struct drm_panel *active_panel;
-static int nvt_drm_panel_notifier_callback(struct notifier_block *self, unsigned long event, void *data);
+static const struct drm_panel_follower_funcs nvt_panel_follower_funcs;
 #elif defined(_MSM_DRM_NOTIFY_H_)
 static int nvt_drm_notifier_callback(struct notifier_block *self, unsigned long event, void *data);
 #elif defined(CONFIG_FB)
@@ -98,10 +97,27 @@ static void nvt_ts_late_resume(struct early_suspend *h);
 #endif
 static void release_touch_event(void);
 static void release_pen_event(void);
+#ifdef CONFIG_TOUCHSCREEN_XIAOMI_TOUCHFEATURE
 static void nvt_all_para_recovery(void);
+#endif
 
-extern int dsi_panel_lockdown_info_read(unsigned char *plockdowninfo);
-extern void dsi_panel_doubleclick_enable(bool on);
+int nvt_panel_lockdown_info_read(unsigned char *plockdowninfo)
+{
+	if (!plockdowninfo)
+		return -EINVAL;
+
+	memset(plockdowninfo, 0, NVT_LOCKDOWN_SIZE);
+	if (saved_command_line && strstr(saved_command_line, "m82_36_02_0a"))
+		plockdowninfo[1] = 0x36;
+	else
+		plockdowninfo[1] = 0x42;
+
+	return 0;
+}
+
+static inline void dsi_panel_doubleclick_enable(bool on)
+{
+}
 
 uint32_t ENG_RST_ADDR  = 0x7FFF80;
 uint32_t SPI_RD_FAST_ADDR = 0;	//read from dtsi
@@ -1228,9 +1244,13 @@ int switch_pen_input_device(void) {
 
 	msleep(35);
 	mutex_lock(&ts->pen_switch_lock);
+#if defined(NVT_PEN_CONNECT_STRATEGY)
 	enable = ((ts->pen_bluetooth_connect) && !(ts->pen_charge_connect) && !(ts->game_mode_enable));
 	NVT_LOG("pen_bluetooth_connect is %d, pen_charge_connect is %d, game_mode_enable %d, %s pen input device\n",
 	ts->pen_bluetooth_connect, ts->pen_charge_connect, ts->game_mode_enable, enable ? "ENABLE" : "DISABLE");
+#else
+	enable = ts->pen_support ? 1 : 0;
+#endif
 	//---set xdata index to EVENT BUF ADDR---
 	ret = nvt_set_page(ts->mmap->EVENT_BUF_ADDR | EVENT_MAP_HOST_CMD);
 	if (ret < 0) {
@@ -1305,11 +1325,13 @@ static int32_t nvt_parse_dt(struct device *dev)
 	uint32_t temp_val;
 
 #if NVT_TOUCH_SUPPORT_HW_RST
-	ts->reset_gpio = of_get_named_gpio_flags(np, "novatek,reset-gpio", 0, &ts->reset_flags);
-	NVT_LOG("novatek,reset-gpio=%d\n", ts->reset_gpio);
+	ts->reset_gpiod = devm_gpiod_get_optional(dev, "novatek,reset", GPIOD_OUT_LOW);
+	if (IS_ERR(ts->reset_gpiod))
+		return PTR_ERR(ts->reset_gpiod);
 #endif
-	ts->irq_gpio = of_get_named_gpio_flags(np, "novatek,irq-gpio", 0, &ts->irq_flags);
-	NVT_LOG("novatek,irq-gpio=%d\n", ts->irq_gpio);
+	ts->irq_gpiod = devm_gpiod_get_optional(dev, "novatek,irq", GPIOD_IN);
+	if (IS_ERR(ts->irq_gpiod))
+		return PTR_ERR(ts->irq_gpiod);
 
 	ts->pen_support = of_property_read_bool(np, "novatek,pen-support");
 	NVT_LOG("novatek,pen-support=%d\n", ts->pen_support);
@@ -1429,7 +1451,7 @@ static int32_t nvt_parse_dt(struct device *dev)
 
 static int nvt_get_panel_type(struct nvt_ts_data *ts_data)
 {
-	int i;
+	int i = -1;
 	int j;
 	u8 *lockdown = ts_data->lockdown_info;
 	struct nvt_config_info *panel_list = ts->config_array;
@@ -1502,36 +1524,7 @@ return:
 *******************************************************/
 static int nvt_gpio_config(struct nvt_ts_data *ts)
 {
-	int32_t ret = 0;
-
-#if NVT_TOUCH_SUPPORT_HW_RST
-	/* request RST-pin (Output/High) */
-	if (gpio_is_valid(ts->reset_gpio)) {
-		ret = gpio_request_one(ts->reset_gpio, GPIOF_OUT_INIT_LOW, "NVT-tp-rst");
-		if (ret) {
-			NVT_ERR("Failed to request NVT-tp-rst GPIO\n");
-			goto err_request_reset_gpio;
-		}
-	}
-#endif
-
-	/* request INT-pin (Input) */
-	if (gpio_is_valid(ts->irq_gpio)) {
-		ret = gpio_request_one(ts->irq_gpio, GPIOF_IN, "NVT-int");
-		if (ret) {
-			NVT_ERR("Failed to request NVT-int GPIO\n");
-			goto err_request_irq_gpio;
-		}
-	}
-
-	return ret;
-
-err_request_irq_gpio:
-#if NVT_TOUCH_SUPPORT_HW_RST
-	gpio_free(ts->reset_gpio);
-err_request_reset_gpio:
-#endif
-	return ret;
+	return 0;
 }
 
 /*******************************************************
@@ -1543,12 +1536,6 @@ return:
 *******************************************************/
 static void nvt_gpio_deconfig(struct nvt_ts_data *ts)
 {
-	if (gpio_is_valid(ts->irq_gpio))
-		gpio_free(ts->irq_gpio);
-#if NVT_TOUCH_SUPPORT_HW_RST
-	if (gpio_is_valid(ts->reset_gpio))
-		gpio_free(ts->reset_gpio);
-#endif
 }
 
 void nvt_set_dbgfw_status(bool enable)
@@ -1833,7 +1820,9 @@ static irqreturn_t nvt_ts_work_func(int irq, void *data)
 		} else {
 			nvt_update_firmware(ts->fw_name);
 		}
+#ifdef CONFIG_TOUCHSCREEN_XIAOMI_TOUCHFEATURE
 		nvt_all_para_recovery();
+#endif
 		switch_pen_input_device();
 		goto XFER_ERROR;
 	}
@@ -2214,10 +2203,8 @@ static int nvt_ts_check_dt(struct device_node *np)
 		node = of_parse_phandle(np, "panel", i);
 		panel = of_drm_find_panel(node);
 		of_node_put(node);
-		if (!IS_ERR(panel)) {
-			active_panel = panel;
+		if (!IS_ERR(panel))
 			return 0;
-		}
 	}
 
 	return PTR_ERR(panel);
@@ -2696,7 +2683,7 @@ static void get_lockdown_info(struct work_struct *work)
 	NVT_LOG("lkdown_readed = %d", ts->lkdown_readed);
 
 	if (!ts->lkdown_readed) {
-		ret = dsi_panel_lockdown_info_read(ts->lockdown_info);
+		ret = nvt_panel_lockdown_info_read(ts->lockdown_info);
 		if (ret < 0) {
 			NVT_ERR("can't get lockdown info");
 		} else {
@@ -2967,7 +2954,7 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 	spi_set_drvdata(client, ts);
 
 	//---prepare for spi parameter---
-	if (ts->client->master->flags & SPI_MASTER_HALF_DUPLEX) {
+	if (ts->client->controller->flags & SPI_CONTROLLER_HALF_DUPLEX) {
 		NVT_ERR("Full duplex not supported by master\n");
 		ret = -EIO;
 		goto err_ckeck_full_duplex;
@@ -3022,6 +3009,7 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 
 	mutex_init(&ts->lock);
 	mutex_init(&ts->xbuf_lock);
+	mutex_init(&ts->pen_switch_lock);
 
 	//---eng reset before TP_RESX high
 	nvt_eng_reset();
@@ -3179,8 +3167,9 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 	} /* if (ts->pen_support) */
 
 	//---set int-pin & request irq---
-	client->irq = gpio_to_irq(ts->irq_gpio);
-	if (client->irq) {
+	if (!client->irq && ts->irq_gpiod)
+		client->irq = gpiod_to_irq(ts->irq_gpiod);
+	if (client->irq > 0) {
 		NVT_LOG("int_trigger_type=%d\n", ts->int_trigger_type);
 		ts->irq_enabled = true;
 		ret = request_threaded_irq(client->irq, NULL, nvt_ts_work_func,
@@ -3304,11 +3293,14 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 #endif
 
 #if defined(CONFIG_DRM_PANEL)
-	ts->drm_panel_notif.notifier_call = nvt_drm_panel_notifier_callback;
-	ret = mi_drm_register_client(&ts->drm_panel_notif);
-	if(ret) {
-		NVT_ERR("register drm_notifier failed. ret=%d\n", ret);
-		goto err_register_drm_panel_notif_failed;
+	if (drm_is_panel_follower(&client->dev)) {
+		ts->panel_follower.funcs = &nvt_panel_follower_funcs;
+		ret = drm_panel_add_follower(&client->dev, &ts->panel_follower);
+		if (ret) {
+			NVT_ERR("register drm panel follower failed. ret=%d\n", ret);
+			goto err_register_drm_panel_notif_failed;
+		}
+		ts->panel_follower_registered = true;
 	}
 #elif defined(_MSM_DRM_NOTIFY_H_)
 	ts->drm_notif.notifier_call = nvt_drm_notifier_callback;
@@ -3383,11 +3375,12 @@ if (pen_charge_state_notifier_unregister_client(&ts->pen_charge_state_notifier))
 err_register_pen_charge_state_failed:
 #endif
 	mutex_destroy(&ts->pen_switch_lock);
-	destroy_workqueue(ts->set_touchfeature_wq);
-#if CONFIG_TOUCHSCREEN_XIAOMI_TOUCHFEATURE
+#ifdef CONFIG_TOUCHSCREEN_XIAOMI_TOUCHFEATURE
+	if (ts->set_touchfeature_wq)
+		destroy_workqueue(ts->set_touchfeature_wq);
 err_create_set_touchfeature_work_queue:
-	destroy_workqueue(ts->event_wq);
 #endif
+	destroy_workqueue(ts->event_wq);
 err_alloc_work_thread_failed:
 
 #if NVT_TOUCH_MP
@@ -3485,14 +3478,14 @@ Description:
 return:
 	Executive outcomes. 0---succeed.
 *******************************************************/
-static int32_t nvt_ts_remove(struct spi_device *client)
+static void nvt_ts_remove(struct spi_device *client)
 {
 	NVT_LOG("Removing driver...\n");
 
 #if defined(CONFIG_DRM_PANEL)
-	if (active_panel) {
-		if (mi_drm_unregister_client(&ts->drm_panel_notif))
-			NVT_ERR("Error occurred while unregistering drm_panel_notifier.\n");
+	if (ts->panel_follower_registered) {
+		drm_panel_remove_follower(&ts->panel_follower);
+		ts->panel_follower_registered = false;
 	}
 #elif defined(_MSM_DRM_NOTIFY_H_)
 	if (msm_drm_unregister_client(&ts->drm_notif))
@@ -3522,8 +3515,10 @@ static int32_t nvt_ts_remove(struct spi_device *client)
 	destroy_workqueue(ts->event_wq);
 	ts->event_wq = NULL;
 
+#ifdef CONFIG_TOUCHSCREEN_XIAOMI_TOUCHFEATURE
 	if (ts->set_touchfeature_wq)
 		destroy_workqueue(ts->set_touchfeature_wq);
+#endif
 
 #if NVT_TOUCH_ESD_PROTECT
 	if (nvt_esd_check_wq) {
@@ -3574,11 +3569,6 @@ static int32_t nvt_ts_remove(struct spi_device *client)
 
 	spi_set_drvdata(client, NULL);
 
-#if CONFIG_TOUCHSCREEN_XIAOMI_TOUCHFEATURE
-	if (ts->set_touchfeature_wq)
-		destroy_workqueue(ts->set_touchfeature_wq);
-#endif
-
 	if (ts->xbuf) {
 		kfree(ts->xbuf);
 		ts->xbuf = NULL;
@@ -3588,8 +3578,6 @@ static int32_t nvt_ts_remove(struct spi_device *client)
 		kfree(ts);
 		ts = NULL;
 	}
-
-	return 0;
 }
 
 static void nvt_ts_shutdown(struct spi_device *client)
@@ -3599,9 +3587,9 @@ static void nvt_ts_shutdown(struct spi_device *client)
 	nvt_irq_enable(false);
 
 #if defined(CONFIG_DRM_PANEL)
-	if (active_panel) {
-		if (mi_drm_unregister_client(&ts->drm_panel_notif))
-			NVT_ERR("Error occurred while unregistering drm_panel_notifier.\n");
+	if (ts->panel_follower_registered) {
+		drm_panel_remove_follower(&ts->panel_follower);
+		ts->panel_follower_registered = false;
 	}
 #elif defined(_MSM_DRM_NOTIFY_H_)
 	if (msm_drm_unregister_client(&ts->drm_notif))
@@ -3631,7 +3619,7 @@ static void nvt_ts_shutdown(struct spi_device *client)
 	destroy_workqueue(ts->event_wq);
 	ts->event_wq = NULL;
 
-#if CONFIG_TOUCHSCREEN_XIAOMI_TOUCHFEATURE
+#ifdef CONFIG_TOUCHSCREEN_XIAOMI_TOUCHFEATURE
 	if (ts->set_touchfeature_wq)
 		destroy_workqueue(ts->set_touchfeature_wq);
 #endif
@@ -3880,36 +3868,30 @@ static int32_t nvt_ts_resume(struct device *dev)
 
 
 #if defined(CONFIG_DRM_PANEL)
-static int nvt_drm_panel_notifier_callback(struct notifier_block *self, unsigned long event, void *data)
+static int nvt_panel_prepared(struct drm_panel_follower *follower)
 {
-	//struct drm_panel_notifier *evdata = data;
-	struct mi_drm_notifier *evdata = data;
-	int *blank;
-	struct nvt_ts_data *ts =
-		container_of(self, struct nvt_ts_data, drm_panel_notif);
+	struct nvt_ts_data *ts_data =
+		container_of(follower, struct nvt_ts_data, panel_follower);
 
-	if (!evdata)
-		return 0;
-
-	if (evdata->data && ts) {
-		blank = evdata->data;
-		if (event == MI_DRM_PRE_EVENT_BLANK) {
-			if (*blank == MI_DRM_BLANK_POWERDOWN) {
-				NVT_LOG("event=%lu, *blank=%d\n", event, *blank);
-				flush_workqueue(ts->event_wq);
-				nvt_ts_suspend(&ts->client->dev);
-			}
-		} else if (event == MI_DRM_EVENT_BLANK) {
-			if (*blank == MI_DRM_BLANK_UNBLANK) {
-				NVT_LOG("event=%lu, *blank=%d\n", event, *blank);
-				flush_workqueue(ts->event_wq);
-				queue_work(ts->event_wq, &ts->resume_work);
-			}
-		}
-	}
-
+	flush_workqueue(ts_data->event_wq);
+	queue_work(ts_data->event_wq, &ts_data->resume_work);
 	return 0;
 }
+
+static int nvt_panel_unpreparing(struct drm_panel_follower *follower)
+{
+	struct nvt_ts_data *ts_data =
+		container_of(follower, struct nvt_ts_data, panel_follower);
+
+	flush_workqueue(ts_data->event_wq);
+	nvt_ts_suspend(&ts_data->client->dev);
+	return 0;
+}
+
+static const struct drm_panel_follower_funcs nvt_panel_follower_funcs = {
+	.panel_prepared = nvt_panel_prepared,
+	.panel_unpreparing = nvt_panel_unpreparing,
+};
 #elif defined(_MSM_DRM_NOTIFY_H_)
 static int nvt_drm_notifier_callback(struct notifier_block *self, unsigned long event, void *data)
 {
@@ -3990,6 +3972,7 @@ static void nvt_ts_late_resume(struct early_suspend *h)
 
 static const struct spi_device_id nvt_ts_id[] = {
 	{ NVT_SPI_NAME, 0 },
+	{ "NVT-ts-spi", 0 },
 	{ }
 };
 
@@ -4119,6 +4102,3 @@ module_exit(nvt_driver_exit);
 
 MODULE_DESCRIPTION("Novatek Touchscreen Driver");
 MODULE_LICENSE("GPL");
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 4, 0)
-MODULE_IMPORT_NS(VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver);
-#endif

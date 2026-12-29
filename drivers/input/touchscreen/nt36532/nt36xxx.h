@@ -19,12 +19,16 @@
 #define		_LINUX_NVT_TOUCH_H
 
 #include <linux/delay.h>
+#include <linux/gpio/consumer.h>
 #include <linux/input.h>
 #include <linux/of.h>
 #include <linux/spi/spi.h>
 #include <linux/uaccess.h>
 #include <linux/version.h>
 #include <linux/power_supply.h>
+#if defined(CONFIG_DRM_PANEL)
+#include <drm/drm_panel.h>
+#endif
 
 #ifdef CONFIG_HAS_EARLYSUSPEND
 #include <linux/earlysuspend.h>
@@ -106,7 +110,7 @@ extern const uint16_t touch_key_array[TOUCH_KEY_NUM];
 extern const uint16_t gesture_key_array[];
 #endif
 #define BOOT_UPDATE_FIRMWARE 1
-#define BOOT_UPDATE_FIRMWARE_NAME "novatek_nt36532_m82_fw_tm.bin"
+#define BOOT_UPDATE_FIRMWARE_NAME "novatek/nt36532_tianma.bin"
 #define MP_UPDATE_FIRMWARE_NAME   "novatek_nt36532_m82_mp_tm.bin"
 #define DEFAULT_DEBUG_FW_NAME     "novatek_debug_fw.bin"
 #define DEFAULT_DEBUG_MP_NAME     "novatek_debug_mp.bin"
@@ -125,7 +129,7 @@ extern const uint16_t gesture_key_array[];
 #define NVT_TOUCH_WDT_RECOVERY 1
 
 #define CHECK_PEN_DATA_CHECKSUM 0
-#define NVT_PEN_CONNECT_STRATEGY
+/* #define NVT_PEN_CONNECT_STRATEGY */
 
 #if BOOT_UPDATE_FIRMWARE
 #define SIZE_4KB 4096
@@ -176,7 +180,8 @@ struct nvt_ts_data {
 	uint16_t addr;
 	int8_t phys[32];
 #if defined(CONFIG_DRM_PANEL)
-	struct notifier_block drm_panel_notif;
+	struct drm_panel_follower panel_follower;
+	bool panel_follower_registered;
 #elif defined(_MSM_DRM_NOTIFY_H_)
 	struct notifier_block drm_notif;
 #elif defined(CONFIG_FB)
@@ -203,6 +208,8 @@ struct nvt_ts_data {
 	struct workqueue_struct *set_touchfeature_wq;
 	struct work_struct set_touchfeature_work;
 #endif
+	struct gpio_desc *irq_gpiod;
+	struct gpio_desc *reset_gpiod;
 	int32_t irq_gpio;
 	uint32_t irq_flags;
 	int32_t reset_gpio;
@@ -310,4 +317,5 @@ bool nvt_get_dbgfw_status(void);
 extern void nvt_esd_check_enable(uint8_t enable);
 #endif /* #if NVT_TOUCH_ESD_PROTECT */
 int switch_pen_input_device(void);
+int nvt_panel_lockdown_info_read(unsigned char *plockdowninfo);
 #endif /* _LINUX_NVT_TOUCH_H */

@@ -3,6 +3,7 @@
 #
 config TOUCHSCREEN_NT36532_HOSTDL_SPI
 	bool "Novatek NT36532 host download SPI driver"
+	depends on SPI
 	default n
 	help
 	  Say Y here if you have a Novatek NT36532 no flash touchscreen connected

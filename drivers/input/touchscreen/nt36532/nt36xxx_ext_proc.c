@@ -49,7 +49,6 @@ static struct proc_dir_entry *NVT_proc_raw_entry;
 static struct proc_dir_entry *NVT_proc_diff_entry;
 static struct proc_dir_entry *NVT_proc_pen_diff_entry;
 static struct proc_dir_entry *NVT_proc_xiaomi_lockdown_info_entry;
-extern int dsi_panel_lockdown_info_read(unsigned char *plockdowninfo);
 
 /*******************************************************
 Description:
@@ -841,7 +840,7 @@ static int nvt_xiaomi_lockdown_info_show(struct seq_file *m, void *v)
 {
 	int ret;
 
-	ret = dsi_panel_lockdown_info_read(ts->lockdown_info);
+	ret = nvt_panel_lockdown_info_read(ts->lockdown_info);
 	if (ret < 0) {
 		NVT_ERR("can't get lockdown info");
 	} else {
@@ -859,6 +858,14 @@ static int32_t nvt_xiaomi_lockdown_info_open(struct inode *inode, struct file *f
 	return single_open(file, nvt_xiaomi_lockdown_info_show, NULL);
 }
 
+#ifdef HAVE_PROC_OPS
+static const struct proc_ops nvt_xiaomi_lockdown_info_fops = {
+	.proc_open = nvt_xiaomi_lockdown_info_open,
+	.proc_read = seq_read,
+	.proc_lseek = seq_lseek,
+	.proc_release = single_release,
+};
+#else
 static const struct file_operations nvt_xiaomi_lockdown_info_fops = {
 	.owner = THIS_MODULE,
 	.open = nvt_xiaomi_lockdown_info_open,
@@ -866,6 +873,7 @@ static const struct file_operations nvt_xiaomi_lockdown_info_fops = {
 	.llseek = seq_lseek,
 	.release = single_release,
 };
+#endif
 
 /*******************************************************
 Description:

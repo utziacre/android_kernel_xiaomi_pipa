@@ -74,6 +74,8 @@ struct adreno_smmu_priv {
     void (*resume_translation)(const void *cookie, bool terminate);
     void (*set_prr_bit)(const void *cookie, bool set);
     void (*set_prr_addr)(const void *cookie, phys_addr_t page_addr);
+    int (*get_cbndx)(const void *cookie);
+    int (*get_asid)(const void *cookie);
 };
 
 #endif /* __ADRENO_SMMU_PRIV_H */

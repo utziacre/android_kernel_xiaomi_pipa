@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Read-only PM8150B Fuel Gauge Gen4 and SMB5 charger telemetry driver
- * for Xiaomi Pad 6 (pipa / SM8250).
+ * PM8150B Fuel Gauge Gen4 telemetry and safe SMB5 charging / JEITA
+ * protection driver for Xiaomi Pad 6 (pipa / SM8250).
  *
  * Register layout and scaling follow Qualcomm's downstream fg-reg.h,
  * fg-util.c, smb5-reg.h, and smb5-lib.c (Copyright 2016-2021,
  * The Linux Foundation).
  *
- * This driver performs no writes to fuel gauge SRAM or SMB5 charger
- * control registers; all hardware charging limits and JEITA protections
- * remain under firmware control.
+ * Fuel gauge SRAM remains strictly read-only. SMB5 charger control
+ * enforces the pipa non-FFC float-voltage ceiling (4440 mV normal,
+ * 4100 mV warm), dual-thermistor + connector + charger-die JEITA
+ * protection with hysteresis, and bounded step-ramped USB-PD / DCP /
+ * CDP input current limits while preserving hardware JEITA and AICL.
  */
 
 #include <linux/bitops.h>
@@ -18,6 +20,7 @@
 #include <linux/kobject.h>
 #include <linux/math64.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_wakeup.h>
@@ -37,7 +40,7 @@
 #define FG_BATT_INFO_VBATT_LSB_CP	0x1a6
 #define FG_BATT_INFO_IBATT_LSB_CP	0x1a8
 
-/* PM8150B SMB5 read-only status and configuration registers */
+/* PM8150B SMB5 status and configuration registers */
 #define SMB5_CHGR_PERPH_TYPE		0x1004
 #define SMB5_CHGR_PERPH_SUBTYPE		0x1005
 #define SMB5_CHGR_STATUS_1		0x1006
@@ -54,6 +57,7 @@
 #define SMB5_USBIN_APSD_RESULT		0x1308
 #define SMB5_USBIN_INT_RT_STS		0x1310
 #define SMB5_USBIN_CMD_IL		0x1340
+#define SMB5_USBIN_CMD_ICL_OVERRIDE	0x1342
 #define SMB5_USBIN_ADAPTER_ALLOW_OVR	0x1344
 #define SMB5_USBIN_ADAPTER_ALLOW_CFG	0x1360
 #define SMB5_USBIN_OPTIONS_1_CFG	0x1362
@@ -65,6 +69,50 @@
 
 #define PIPA_BATT_DESIGN_UAH		8840000
 #define PIPA_TCPM_PSY_NAME		"tcpm-source-psy-c440000.spmi:pmic@2:typec@1500"
+
+/* Safe pipa non-FFC charging and JEITA bounds (mV / mA / mC) */
+#define PIPA_FV_BASE_MV			3600
+#define PIPA_FV_STEP_MV			10
+#define PIPA_FV_NORMAL_MV		4440
+#define PIPA_FV_WARM_MV			4100
+#define PIPA_WARM_VBATT_STOP_UV		4120000
+#define PIPA_WARM_VBATT_RESUME_UV	4080000
+#define PIPA_TAPER_VBATT_UV		4400000
+
+#define PIPA_CURR_STEP_MA		50
+#define PIPA_FCC_MIN_MA			500
+#define PIPA_FCC_COLD_MA		850
+#define PIPA_FCC_COOL_MA		1700
+#define PIPA_FCC_WARM_MA		1500
+#define PIPA_FCC_THERM_MID_MA		2200
+#define PIPA_FCC_THERM_HIGH_MA		1500
+#define PIPA_FCC_NORMAL_MAX_MA		3000
+#define PIPA_FCC_PASSIVE_MAX_MA		2000
+
+#define PIPA_ICL_BASE_MA		500
+#define PIPA_ICL_STEP_RAMP_MA		250
+#define PIPA_ICL_CDP_MAX_MA		1500
+#define PIPA_ICL_DCP_MAX_MA		1800
+#define PIPA_ICL_PD_5V_MAX_MA		3000
+#define PIPA_ICL_PD_9V_MAX_MA		2200
+
+#define PIPA_TEMP_HARD_COLD_MC		0
+#define PIPA_TEMP_HARD_COLD_REC_MC	2000
+#define PIPA_TEMP_COLD_MC		5000
+#define PIPA_TEMP_COOL_MC		10000
+#define PIPA_TEMP_WARM_MC		45000
+#define PIPA_TEMP_HARD_HOT_MC		55000
+#define PIPA_TEMP_HARD_HOT_REC_MC	53000
+
+#define PIPA_CONN_WARN_MC		45000
+#define PIPA_CONN_THROTTLE_MC		50000
+#define PIPA_CONN_CUTOFF_MC		55000
+#define PIPA_CONN_REC_MC		50000
+
+#define PIPA_CHG_THROTTLE_MID_MC	58000
+#define PIPA_CHG_THROTTLE_HIGH_MC	65000
+#define PIPA_CHG_CUTOFF_MC		75000
+#define PIPA_CHG_REC_MC			68000
 
 struct pipa_fg {
 	struct device *dev;
@@ -80,8 +128,18 @@ struct pipa_fg {
 	struct iio_channel *conn_therm;
 	struct iio_channel *chg_temp;
 	struct delayed_work poll_work;
+	struct mutex policy_lock;
 	int last_quick_charge_type;
 	bool tcpm_owned;
+	bool charging_control;
+	bool user_charging_disabled;
+	bool jeita_suspend;
+	bool icl_override_active;
+	int sw_health;
+	unsigned int user_fcc_max_ua;
+	unsigned int applied_icl_ma;
+	unsigned int applied_fcc_ma;
+	unsigned int applied_fv_mv;
 	u32 base;
 };
 
@@ -343,6 +401,158 @@ static const struct power_supply_desc pipa_usb_desc = {
 	.get_property = pipa_usb_get_property,
 };
 
+static void pipa_charging_policy_update(struct pipa_fg *fg);
+
+static int pipa_smb5_write_verify(struct pipa_fg *fg, unsigned int reg,
+				  unsigned int mask, unsigned int val)
+{
+	unsigned int cur, verify;
+	int ret;
+
+	ret = regmap_read(fg->regmap, reg, &cur);
+	if (ret)
+		return ret;
+	if ((cur & mask) == (val & mask))
+		return 0;
+
+	if (mask == 0xff)
+		ret = regmap_write(fg->regmap, reg, val & 0xff);
+	else
+		ret = regmap_update_bits(fg->regmap, reg, mask, val);
+	if (ret)
+		return ret;
+
+	ret = regmap_read(fg->regmap, reg, &verify);
+	if (ret)
+		return ret;
+	if ((verify & mask) != (val & mask)) {
+		dev_err_ratelimited(fg->dev,
+				    "SMB5 reg %#x verify mismatch: want=%#x got=%#x\n",
+				    reg, val & mask, verify & mask);
+		return -EIO;
+	}
+	return 0;
+}
+
+static int pipa_smb5_set_fv_mv(struct pipa_fg *fg, unsigned int fv_mv)
+{
+	unsigned int raw;
+	int ret;
+
+	fv_mv = clamp(fv_mv, (unsigned int)PIPA_FV_BASE_MV,
+		      (unsigned int)PIPA_FV_NORMAL_MV);
+	raw = (fv_mv - PIPA_FV_BASE_MV) / PIPA_FV_STEP_MV;
+	ret = pipa_smb5_write_verify(fg, SMB5_CHGR_FV_CFG, 0xff, raw);
+	if (!ret && fg->applied_fv_mv != fv_mv) {
+		dev_info(fg->dev, "SMB5 FV updated: %u mV (raw=%#x)\n",
+			 fv_mv, raw);
+		fg->applied_fv_mv = fv_mv;
+	}
+	return ret;
+}
+
+static int pipa_smb5_set_fcc_ma(struct pipa_fg *fg, unsigned int fcc_ma)
+{
+	unsigned int raw;
+	int ret;
+
+	fcc_ma = clamp(fcc_ma, (unsigned int)PIPA_FCC_MIN_MA,
+		       (unsigned int)PIPA_FCC_NORMAL_MAX_MA);
+	raw = fcc_ma / PIPA_CURR_STEP_MA;
+	ret = pipa_smb5_write_verify(fg, SMB5_CHGR_FCC_CFG, 0xff, raw);
+	if (!ret && fg->applied_fcc_ma != fcc_ma) {
+		dev_info(fg->dev, "SMB5 FCC updated: %u mA (raw=%#x)\n",
+			 fcc_ma, raw);
+		fg->applied_fcc_ma = fcc_ma;
+	}
+	return ret;
+}
+
+static int pipa_smb5_set_charging_en(struct pipa_fg *fg, bool enable)
+{
+	return pipa_smb5_write_verify(fg, SMB5_CHGR_CHARGING_EN_CMD, BIT(0),
+				      enable ? BIT(0) : 0);
+}
+
+static void pipa_smb5_reset_icl(struct pipa_fg *fg)
+{
+	unsigned int raw = PIPA_ICL_BASE_MA / PIPA_CURR_STEP_MA;
+
+	pipa_smb5_write_verify(fg, SMB5_USBIN_ICL_CFG, 0xff, raw);
+	if (fg->icl_override_active) {
+		pipa_smb5_write_verify(fg, SMB5_USBIN_LOAD_CFG, BIT(4), 0);
+		fg->icl_override_active = false;
+	}
+	fg->applied_icl_ma = PIPA_ICL_BASE_MA;
+}
+
+static int pipa_smb5_apply_icl_ma(struct pipa_fg *fg, unsigned int icl_ma)
+{
+	unsigned int raw;
+	int ret;
+
+	icl_ma = clamp(icl_ma, (unsigned int)PIPA_ICL_BASE_MA,
+		       (unsigned int)PIPA_ICL_PD_5V_MAX_MA);
+	if (icl_ma <= PIPA_ICL_BASE_MA) {
+		pipa_smb5_reset_icl(fg);
+		return 0;
+	}
+
+	raw = icl_ma / PIPA_CURR_STEP_MA;
+	/*
+	 * Configure ICL before enabling HC override; preserve USB2/USB3 and
+	 * AICL configuration bits.
+	 */
+	ret = pipa_smb5_write_verify(fg, SMB5_USBIN_ICL_CFG, 0xff, raw);
+	if (ret)
+		goto fail;
+	ret = pipa_smb5_write_verify(fg, SMB5_USBIN_ICL_OPTIONS, BIT(0), BIT(0));
+	if (ret)
+		goto fail;
+	ret = pipa_smb5_write_verify(fg, SMB5_USBIN_CMD_ICL_OVERRIDE, BIT(0), 0);
+	if (ret)
+		goto fail;
+	ret = pipa_smb5_write_verify(fg, SMB5_USBIN_LOAD_CFG, BIT(4), BIT(4));
+	if (ret)
+		goto fail;
+
+	fg->icl_override_active = true;
+	if (fg->applied_icl_ma != icl_ma) {
+		dev_info(fg->dev, "SMB5 ICL updated: %u mA (raw=%#x)\n",
+			 icl_ma, raw);
+		fg->applied_icl_ma = icl_ma;
+	}
+	return 0;
+
+fail:
+	pipa_smb5_reset_icl(fg);
+	return ret;
+}
+
+static bool pipa_pd_regs_safe(struct pipa_fg *fg)
+{
+	static const struct {
+		unsigned int reg;
+		unsigned int mask;
+		unsigned int val;
+	} checks[] = {
+		{ SMB5_USBIN_ADAPTER_ALLOW_CFG, 0x0f, 0x0c },
+		{ SMB5_USBIN_ADAPTER_ALLOW_OVR, 0x0f, 0x00 },
+		{ SMB5_DCDC_FSW_CFG, 0xff, 0x08 },
+		{ SMB5_USBIN_OPTIONS_1_CFG, BIT(6) | BIT(5) | BIT(2), 0x00 },
+	};
+	unsigned int val;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(checks); i++) {
+		if (regmap_read(fg->regmap, checks[i].reg, &val))
+			return false;
+		if ((val & checks[i].mask) != checks[i].val)
+			return false;
+	}
+	return true;
+}
+
 static int pipa_fg_get_property(struct power_supply *psy,
 				enum power_supply_property prop,
 				union power_supply_propval *val)
@@ -398,6 +608,8 @@ static int pipa_fg_get_property(struct power_supply *psy,
 			val->intval = POWER_SUPPLY_HEALTH_COLD;
 		else if (status & (BIT(3) | BIT(1)))
 			val->intval = POWER_SUPPLY_HEALTH_OVERHEAT;
+		else if (fg->sw_health != POWER_SUPPLY_HEALTH_GOOD)
+			val->intval = fg->sw_health;
 		else if (status & BIT(4))
 			val->intval = POWER_SUPPLY_HEALTH_COOL;
 		else if (status & BIT(5))
@@ -500,6 +712,34 @@ static int pipa_fg_get_property(struct power_supply *psy,
 	}
 }
 
+static int pipa_fg_set_property(struct power_supply *psy,
+				enum power_supply_property prop,
+				const union power_supply_propval *val)
+{
+	struct pipa_fg *fg = power_supply_get_drvdata(psy);
+
+	switch (prop) {
+	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX:
+		if (val->intval < 0)
+			return -EINVAL;
+		mutex_lock(&fg->policy_lock);
+		fg->user_fcc_max_ua = min_t(unsigned int, val->intval,
+					    PIPA_FCC_NORMAL_MAX_MA * 1000);
+		mutex_unlock(&fg->policy_lock);
+		pipa_charging_policy_update(fg);
+		power_supply_changed(fg->psy);
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
+static int pipa_fg_property_is_writeable(struct power_supply *psy,
+					 enum power_supply_property prop)
+{
+	return prop == POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX;
+}
+
 static ssize_t charging_enabled_show(struct device *dev,
 				     struct device_attribute *attr, char *buf)
 {
@@ -509,9 +749,31 @@ static ssize_t charging_enabled_show(struct device *dev,
 
 	return ret ? ret : sysfs_emit(buf, "%u\n", !!(value & BIT(0)));
 }
-static DEVICE_ATTR_RO(charging_enabled);
+
+static ssize_t charging_enabled_store(struct device *dev,
+				      struct device_attribute *attr,
+				      const char *buf, size_t count)
+{
+	struct pipa_fg *fg = power_supply_get_drvdata(dev_get_drvdata(dev));
+	bool enable;
+	int ret;
+
+	ret = kstrtobool(buf, &enable);
+	if (ret)
+		return ret;
+
+	mutex_lock(&fg->policy_lock);
+	fg->user_charging_disabled = !enable;
+	mutex_unlock(&fg->policy_lock);
+
+	pipa_charging_policy_update(fg);
+	power_supply_changed(fg->psy);
+	return count;
+}
+static DEVICE_ATTR_RW(charging_enabled);
 static struct device_attribute dev_attr_battery_charging_enabled =
-	__ATTR(battery_charging_enabled, 0444, charging_enabled_show, NULL);
+	__ATTR(battery_charging_enabled, 0644, charging_enabled_show,
+	       charging_enabled_store);
 
 static struct attribute *pipa_battery_compat_attrs[] = {
 	&dev_attr_charging_enabled.attr,
@@ -543,7 +805,40 @@ static const struct power_supply_desc pipa_fg_desc = {
 	.properties = pipa_fg_properties,
 	.num_properties = ARRAY_SIZE(pipa_fg_properties),
 	.get_property = pipa_fg_get_property,
+	.set_property = pipa_fg_set_property,
+	.property_is_writeable = pipa_fg_property_is_writeable,
 };
+
+static ssize_t charging_control_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	struct pipa_fg *fg = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%u\n", fg->charging_control ? 1 : 0);
+}
+
+static ssize_t charging_control_store(struct device *dev,
+				      struct device_attribute *attr,
+				      const char *buf, size_t count)
+{
+	struct pipa_fg *fg = dev_get_drvdata(dev);
+	bool enable;
+	int ret;
+
+	ret = kstrtobool(buf, &enable);
+	if (ret)
+		return ret;
+
+	mutex_lock(&fg->policy_lock);
+	fg->charging_control = enable;
+	mutex_unlock(&fg->policy_lock);
+
+	pipa_charging_policy_update(fg);
+	power_supply_changed(fg->psy);
+	power_supply_changed(fg->usb);
+	return count;
+}
+static DEVICE_ATTR_RW(charging_control);
 
 static ssize_t charge_temperatures_show(struct device *dev,
 					struct device_attribute *attr, char *buf)
@@ -617,10 +912,270 @@ static DEVICE_ATTR_RO(smb5_snapshot);
 
 static struct attribute *pipa_fg_attrs[] = {
 	&dev_attr_charge_temperatures.attr,
+	&dev_attr_charging_control.attr,
 	&dev_attr_smb5_snapshot.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(pipa_fg);
+
+static bool pipa_usb_is_present(struct pipa_fg *fg)
+{
+	unsigned int val = 0;
+
+	if (regmap_read(fg->regmap, SMB5_USBIN_INT_RT_STS, &val))
+		return false;
+	return !!(val & BIT(4));
+}
+
+static unsigned int pipa_compute_icl_target(struct pipa_fg *fg,
+					    int *contract_uv_out)
+{
+	unsigned int usbin_rt = 0, pwr_path = 0, typec_misc = 0;
+	unsigned int cmd_il = 0, aicl_opt = 0, apsd_sts = 0, apsd_res = 0;
+	union power_supply_propval val = {};
+	int ret;
+
+	*contract_uv_out = 5000000;
+
+	if (regmap_read(fg->regmap, SMB5_USBIN_INT_RT_STS, &usbin_rt))
+		return PIPA_ICL_BASE_MA;
+	if (!(usbin_rt & BIT(4)))
+		return PIPA_ICL_BASE_MA;
+	/* Input OV/UV/collapse fault: fall back immediately to 500 mA. */
+	if (usbin_rt & (BIT(3) | BIT(2) | BIT(0)))
+		return PIPA_ICL_BASE_MA;
+
+	if (regmap_read(fg->regmap, SMB5_TYPEC_MISC_STATUS, &typec_misc))
+		return PIPA_ICL_BASE_MA;
+	/* Source / boost mode: never override ICL. */
+	if (typec_misc & BIT(6))
+		return PIPA_ICL_BASE_MA;
+
+	if (regmap_read(fg->regmap, SMB5_DCDC_POWER_PATH_STATUS, &pwr_path))
+		return PIPA_ICL_BASE_MA;
+	if ((pwr_path & (BIT(4) | BIT(0))) != (BIT(4) | BIT(0)))
+		return PIPA_ICL_BASE_MA;
+
+	if (regmap_read(fg->regmap, SMB5_USBIN_CMD_IL, &cmd_il) ||
+	    (cmd_il & BIT(0)))
+		return PIPA_ICL_BASE_MA;
+
+	/* Require hardware AICL enabled before raising ICL above 500 mA. */
+	if (regmap_read(fg->regmap, SMB5_USBIN_AICL_OPTIONS, &aicl_opt) ||
+	    !(aicl_opt & BIT(2)))
+		return PIPA_ICL_BASE_MA;
+
+	if (!fg->charging_control)
+		return PIPA_ICL_BASE_MA;
+
+	if (fg->tcpm_owned) {
+		ret = pipa_tcpm_report(POWER_SUPPLY_PROP_USB_TYPE, &val);
+		if (!ret && val.intval == POWER_SUPPLY_USB_TYPE_PD &&
+		    pipa_pd_regs_safe(fg)) {
+			union power_supply_propval vmax = {}, imax = {};
+			unsigned int pd_ma, cap_ma;
+
+			if (!pipa_tcpm_report(POWER_SUPPLY_PROP_VOLTAGE_MAX, &vmax) &&
+			    !pipa_tcpm_report(POWER_SUPPLY_PROP_CURRENT_MAX, &imax) &&
+			    vmax.intval >= 4750000 && vmax.intval <= 9500000 &&
+			    imax.intval >= PIPA_ICL_BASE_MA * 1000) {
+				*contract_uv_out = vmax.intval;
+				pd_ma = imax.intval / 1000;
+				cap_ma = (vmax.intval >= 8500000) ?
+					 PIPA_ICL_PD_9V_MAX_MA :
+					 PIPA_ICL_PD_5V_MAX_MA;
+				return clamp(pd_ma, (unsigned int)PIPA_ICL_BASE_MA,
+					     cap_ma);
+			}
+		}
+	}
+
+	if (!regmap_read(fg->regmap, SMB5_USBIN_APSD_STATUS, &apsd_sts) &&
+	    (apsd_sts & BIT(0)) &&
+	    !regmap_read(fg->regmap, SMB5_USBIN_APSD_RESULT, &apsd_res)) {
+		if (apsd_res & BIT(3))
+			return PIPA_ICL_DCP_MAX_MA;
+		if (apsd_res & BIT(2))
+			return PIPA_ICL_CDP_MAX_MA;
+	}
+
+	return PIPA_ICL_BASE_MA;
+}
+
+static void pipa_charging_policy_update(struct pipa_fg *fg)
+{
+	int main_temp, slave_temp, conn_temp, chg_temp, vbus_uv = 0;
+	int t_cold, t_hot, contract_uv = 5000000, ret;
+	unsigned int chgr_sts2 = 0, chgr_sts7 = 0, usbin_rt = 0, typec_misc = 0;
+	unsigned int fv_mv = PIPA_FV_NORMAL_MV;
+	unsigned int fcc_ma = PIPA_FCC_NORMAL_MAX_MA;
+	unsigned int icl_target_ma = PIPA_ICL_BASE_MA;
+	unsigned int next_icl_ma;
+	union power_supply_propval vbatt = {};
+	bool prev_suspend, usb_sink;
+
+	mutex_lock(&fg->policy_lock);
+
+	/*
+	 * Always enforce the safe non-FFC float-voltage ceiling even if an
+	 * ADC channel read transiently fails.
+	 */
+	ret = iio_read_channel_processed(fg->batt_therm, &main_temp);
+	if (ret < 0)
+		goto fail_safe;
+	ret = iio_read_channel_processed(fg->slave_therm, &slave_temp);
+	if (ret < 0)
+		goto fail_safe;
+	ret = iio_read_channel_processed(fg->conn_therm, &conn_temp);
+	if (ret < 0)
+		goto fail_safe;
+	ret = iio_read_channel_processed(fg->chg_temp, &chg_temp);
+	if (ret < 0)
+		goto fail_safe;
+
+	if (pipa_fg_get_property(fg->psy, POWER_SUPPLY_PROP_VOLTAGE_NOW, &vbatt))
+		vbatt.intval = 0;
+
+	regmap_read(fg->regmap, SMB5_CHGR_STATUS_2, &chgr_sts2);
+	regmap_read(fg->regmap, SMB5_CHGR_STATUS_7, &chgr_sts7);
+	regmap_read(fg->regmap, SMB5_USBIN_INT_RT_STS, &usbin_rt);
+	regmap_read(fg->regmap, SMB5_TYPEC_MISC_STATUS, &typec_misc);
+
+	t_cold = min(main_temp, slave_temp);
+	t_hot = max(main_temp, slave_temp);
+	prev_suspend = fg->jeita_suspend;
+
+	/* Hard JEITA / connector / charger thermal cutoff with hysteresis. */
+	if (t_cold < PIPA_TEMP_HARD_COLD_MC ||
+	    t_hot >= PIPA_TEMP_HARD_HOT_MC ||
+	    conn_temp >= PIPA_CONN_CUTOFF_MC ||
+	    chg_temp >= PIPA_CHG_CUTOFF_MC ||
+	    (chgr_sts2 & BIT(1)) ||
+	    (chgr_sts7 & GENMASK(3, 0)) ||
+	    (t_hot >= PIPA_TEMP_WARM_MC && vbatt.intval >= PIPA_WARM_VBATT_STOP_UV)) {
+		fg->jeita_suspend = true;
+	} else if (fg->jeita_suspend &&
+		   t_cold >= PIPA_TEMP_HARD_COLD_REC_MC &&
+		   t_hot <= PIPA_TEMP_HARD_HOT_REC_MC &&
+		   conn_temp <= PIPA_CONN_REC_MC &&
+		   chg_temp <= PIPA_CHG_REC_MC &&
+		   !(t_hot >= PIPA_TEMP_WARM_MC &&
+		     vbatt.intval >= PIPA_WARM_VBATT_RESUME_UV)) {
+		fg->jeita_suspend = false;
+	}
+
+	if (fg->jeita_suspend != prev_suspend)
+		dev_warn(fg->dev,
+			 "JEITA charging %s (batt=%d/%d conn=%d chg=%d mC vbatt=%d uV sts2=%#x sts7=%#x)\n",
+			 fg->jeita_suspend ? "SUSPENDED" : "RESUMED",
+			 main_temp, slave_temp, conn_temp, chg_temp,
+			 vbatt.intval, chgr_sts2, chgr_sts7);
+
+	/* Report accurate software JEITA health state. */
+	if (t_cold < PIPA_TEMP_HARD_COLD_MC)
+		fg->sw_health = POWER_SUPPLY_HEALTH_COLD;
+	else if (t_hot >= PIPA_TEMP_HARD_HOT_MC ||
+		 conn_temp >= PIPA_CONN_CUTOFF_MC ||
+		 chg_temp >= PIPA_CHG_CUTOFF_MC)
+		fg->sw_health = POWER_SUPPLY_HEALTH_OVERHEAT;
+	else if (t_hot >= PIPA_TEMP_WARM_MC)
+		fg->sw_health = POWER_SUPPLY_HEALTH_WARM;
+	else if (t_cold < PIPA_TEMP_COOL_MC)
+		fg->sw_health = POWER_SUPPLY_HEALTH_COOL;
+	else
+		fg->sw_health = POWER_SUPPLY_HEALTH_GOOD;
+
+	/* Select safe FV and FCC for the current thermal and voltage band. */
+	if (fg->jeita_suspend) {
+		fv_mv = (t_hot >= PIPA_TEMP_WARM_MC) ?
+			PIPA_FV_WARM_MV : PIPA_FV_NORMAL_MV;
+		fcc_ma = PIPA_FCC_MIN_MA;
+	} else if (t_cold < PIPA_TEMP_COLD_MC) {
+		fcc_ma = PIPA_FCC_COLD_MA;
+	} else if (t_cold < PIPA_TEMP_COOL_MC) {
+		fcc_ma = PIPA_FCC_COOL_MA;
+	} else if (t_hot >= PIPA_TEMP_WARM_MC) {
+		fv_mv = PIPA_FV_WARM_MV;
+		fcc_ma = PIPA_FCC_WARM_MA;
+	} else {
+		fcc_ma = fg->charging_control ?
+			 PIPA_FCC_NORMAL_MAX_MA : PIPA_FCC_PASSIVE_MAX_MA;
+		if (chg_temp >= PIPA_CHG_THROTTLE_HIGH_MC ||
+		    vbatt.intval >= PIPA_TAPER_VBATT_UV)
+			fcc_ma = min(fcc_ma, (unsigned int)PIPA_FCC_THERM_HIGH_MA);
+		else if (chg_temp >= PIPA_CHG_THROTTLE_MID_MC ||
+			 conn_temp >= PIPA_CONN_WARN_MC)
+			fcc_ma = min(fcc_ma, (unsigned int)PIPA_FCC_THERM_MID_MA);
+	}
+
+	if (fg->user_fcc_max_ua) {
+		unsigned int user_ma = fg->user_fcc_max_ua / 1000;
+
+		fcc_ma = min(fcc_ma, max(user_ma, (unsigned int)PIPA_FCC_MIN_MA));
+	}
+
+	pipa_smb5_set_fv_mv(fg, fv_mv);
+	pipa_smb5_set_fcc_ma(fg, fcc_ma);
+	pipa_smb5_set_charging_en(fg, !fg->user_charging_disabled &&
+				      !fg->jeita_suspend);
+
+	/* Bounded step-ramped USB ICL control; immediately reset on unplug. */
+	usb_sink = (usbin_rt & BIT(4)) && !(typec_misc & BIT(6));
+	if (!usb_sink) {
+		pipa_smb5_reset_icl(fg);
+		mutex_unlock(&fg->policy_lock);
+		return;
+	}
+
+	icl_target_ma = pipa_compute_icl_target(fg, &contract_uv);
+
+	if (fg->jeita_suspend || fg->user_charging_disabled ||
+	    conn_temp >= PIPA_CONN_THROTTLE_MC ||
+	    chg_temp >= PIPA_CHG_THROTTLE_HIGH_MC ||
+	    (chgr_sts7 & GENMASK(5, 0))) {
+		icl_target_ma = PIPA_ICL_BASE_MA;
+	} else if (t_hot >= PIPA_TEMP_WARM_MC || t_cold < PIPA_TEMP_COLD_MC) {
+		icl_target_ma = min(icl_target_ma, 1000U);
+	} else if (chg_temp >= PIPA_CHG_THROTTLE_MID_MC ||
+		   conn_temp >= PIPA_CONN_WARN_MC) {
+		icl_target_ma = min(icl_target_ma, 1500U);
+	}
+
+	/* Round down to 50 mA SMB5 step. */
+	icl_target_ma = (icl_target_ma / PIPA_CURR_STEP_MA) * PIPA_CURR_STEP_MA;
+	icl_target_ma = max(icl_target_ma, (unsigned int)PIPA_ICL_BASE_MA);
+
+	ret = iio_read_channel_processed(fg->usb_voltage, &vbus_uv);
+	if (ret < 0)
+		vbus_uv = 0;
+
+	if (icl_target_ma <= fg->applied_icl_ma) {
+		next_icl_ma = icl_target_ma;
+	} else {
+		int vbus_min_uv = (contract_uv >= 8500000) ? 8200000 : 4550000;
+
+		if (vbus_uv < vbus_min_uv) {
+			/* Back off on VBUS droop instead of pushing harder. */
+			next_icl_ma = fg->applied_icl_ma >
+				      PIPA_ICL_BASE_MA + PIPA_ICL_STEP_RAMP_MA ?
+				      fg->applied_icl_ma - PIPA_ICL_STEP_RAMP_MA :
+				      PIPA_ICL_BASE_MA;
+		} else {
+			next_icl_ma = min(icl_target_ma,
+					  fg->applied_icl_ma +
+					  PIPA_ICL_STEP_RAMP_MA);
+		}
+	}
+
+	pipa_smb5_apply_icl_ma(fg, next_icl_ma);
+	mutex_unlock(&fg->policy_lock);
+	return;
+
+fail_safe:
+	pipa_smb5_set_fv_mv(fg, PIPA_FV_NORMAL_MV);
+	pipa_smb5_reset_icl(fg);
+	mutex_unlock(&fg->policy_lock);
+}
 
 static int pipa_quick_charge_type(struct pipa_fg *fg)
 {
@@ -712,12 +1267,16 @@ static void pipa_fg_poll(struct work_struct *work)
 {
 	struct pipa_fg *fg = container_of(to_delayed_work(work), struct pipa_fg,
 					  poll_work);
+	unsigned int interval_ms;
 
+	pipa_charging_policy_update(fg);
 	pipa_quick_charge_notify(fg);
 	power_supply_changed(fg->psy);
 	power_supply_changed(fg->usb);
+
+	interval_ms = pipa_usb_is_present(fg) ? 2000 : 5000;
 	queue_delayed_work(system_freezable_wq, &fg->poll_work,
-			   msecs_to_jiffies(5000));
+			   msecs_to_jiffies(interval_ms));
 }
 
 static void pipa_fg_stop(void *data)
@@ -735,9 +1294,12 @@ static irqreturn_t pipa_usb_plugin_irq(int irq, void *data)
 	if (!regmap_read(fg->regmap, SMB5_USBIN_INT_RT_STS, &present))
 		dev_info(fg->dev, "USB plugin IRQ present=%d status=%#x\n",
 			 !!(present & BIT(4)), present);
+	pipa_charging_policy_update(fg);
 	pipa_quick_charge_notify(fg);
 	power_supply_changed(fg->psy);
 	power_supply_changed(fg->usb);
+	mod_delayed_work(system_freezable_wq, &fg->poll_work,
+			 msecs_to_jiffies(500));
 	return IRQ_HANDLED;
 }
 
@@ -759,7 +1321,7 @@ static void pipa_fg_log_initial_state(struct pipa_fg *fg)
 	pipa_fg_get_property(fg->psy, POWER_SUPPLY_PROP_TEMP, &temp);
 
 	dev_info(fg->dev,
-		 "read-only telemetry ready: soc=%d%% vbatt=%duV ibatt=%duA temp=%ddC fv=%duV fcc=%duA icl=%duA chg_en=%#x allow=%#x fsw=%#x\n",
+		 "charging control ready: soc=%d%% vbatt=%duV ibatt=%duA temp=%ddC fv=%duV fcc=%duA icl=%duA chg_en=%#x allow=%#x fsw=%#x\n",
 		 soc.intval, vbatt.intval, ibatt.intval, temp.intval,
 		 3600000 + fv * 10000, fcc * 50000, icl * 50000,
 		 chg_en, allow, fsw);
@@ -782,6 +1344,10 @@ static int pipa_fg_probe(struct platform_device *pdev)
 
 	fg->dev = &pdev->dev;
 	fg->last_quick_charge_type = -1;
+	fg->charging_control = true;
+	fg->sw_health = POWER_SUPPLY_HEALTH_GOOD;
+	fg->applied_icl_ma = PIPA_ICL_BASE_MA;
+	mutex_init(&fg->policy_lock);
 	platform_set_drvdata(pdev, fg);
 
 	typec = of_find_compatible_node(NULL, NULL, "qcom,pm8150b-typec");
@@ -875,8 +1441,9 @@ static int pipa_fg_probe(struct platform_device *pdev)
 
 	device_init_wakeup(&pdev->dev, true);
 	enable_irq_wake(irq);
+	pipa_charging_policy_update(fg);
 	queue_delayed_work(system_freezable_wq, &fg->poll_work,
-			   msecs_to_jiffies(5000));
+			   msecs_to_jiffies(2000));
 
 	pipa_fg_log_initial_state(fg);
 	return 0;
@@ -898,5 +1465,5 @@ static struct platform_driver pipa_fg_driver = {
 };
 module_platform_driver(pipa_fg_driver);
 
-MODULE_DESCRIPTION("Xiaomi Pad 6 PM8150B read-only fuel gauge and SMB5 telemetry driver");
+MODULE_DESCRIPTION("Xiaomi Pad 6 PM8150B fuel gauge and safe SMB5 charging driver");
 MODULE_LICENSE("GPL");

@@ -1676,8 +1676,7 @@ int kgsl_pwrctrl_enable_cx_gdsc(struct kgsl_device *device)
 	if (!ret) {
 		/* Dump the cx regulator consumer list */
 		if (pwr->cx_regulator) {
-			dev_err(device->dev, "GPU CX wait timeout. Dumping CX votes:\n");
-			qcom_clk_dump(NULL, pwr->cx_regulator, false);
+			dev_err(device->dev, "GPU CX wait timeout\n");
 		} else {
 			dev_err(device->dev, "GPU CX wait timeout\n");
 		}
@@ -1789,7 +1788,7 @@ static int kgsl_pwrctrl_probe_cx_gdsc(struct kgsl_device *device, struct platfor
 {
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
 
-	if (of_property_read_bool(pdev->dev.of_node, "power-domains")) {
+	if (of_property_present(pdev->dev.of_node, "power-domains")) {
 		/* Get virtual device handle for CX GDSC to control it */
 		struct device *cx_pd = dev_pm_domain_attach_by_name(&pdev->dev, "cx");
 
@@ -1825,7 +1824,7 @@ static int kgsl_pwrctrl_probe_gx_gdsc(struct kgsl_device *device, struct platfor
 {
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
 
-	if (of_property_read_bool(pdev->dev.of_node, "power-domains")) {
+	if (of_property_present(pdev->dev.of_node, "power-domains")) {
 		/* Get virtual device handle for GX GDSC to control it */
 		struct device *gx_pd = dev_pm_domain_attach_by_name(&pdev->dev, "gx");
 
@@ -2222,7 +2221,7 @@ static int register_thermal_cooling_device(struct kgsl_device *device, struct de
 	if (ret)
 		goto err;
 
-	pwr->cooling_dev = thermal_of_cooling_device_register(np, name, device,
+	pwr->cooling_dev = thermal_of_cooling_device_register(np, 0, name, device,
 			&kgsl_cooling_ops);
 	if (IS_ERR(pwr->cooling_dev)) {
 		dev_pm_qos_remove_request(&pwr->pmqos_max_freq);

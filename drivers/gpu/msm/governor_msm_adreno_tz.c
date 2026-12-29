@@ -7,6 +7,7 @@
 #include <linux/devfreq.h>
 #include <linux/dma-mapping.h>
 #include <linux/math64.h>
+#include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/spinlock.h>
 #include <linux/slab.h>
@@ -21,7 +22,17 @@
 #endif
 #include <linux/qtee_shmbridge.h>
 
-#include "governor.h"
+static inline int qcom_scm_io_reset(void)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int qcom_scm_dcvs_update(int level, s64 total_time, s64 busy_time)
+{
+	return -EOPNOTSUPP;
+}
+
+#include <linux/devfreq-governor.h>
 #include "msm_adreno_devfreq.h"
 
 static DEFINE_SPINLOCK(tz_lock);

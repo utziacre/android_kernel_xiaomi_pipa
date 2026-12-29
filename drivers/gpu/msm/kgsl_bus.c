@@ -99,10 +99,7 @@ int kgsl_bus_update(struct kgsl_device *device,
 
 void kgsl_icc_set_tag(struct kgsl_pwrctrl *pwr, int buslevel)
 {
-	if (buslevel == pwr->pwrlevels[0].bus_max)
-		icc_set_tag(pwr->icc_path, QCOM_ICC_TAG_ALWAYS | QCOM_ICC_TAG_PERF_MODE);
-	else
-		icc_set_tag(pwr->icc_path, QCOM_ICC_TAG_ALWAYS);
+	icc_set_tag(pwr->icc_path, QCOM_ICC_TAG_ALWAYS);
 }
 
 static void validate_pwrlevels(struct kgsl_device *device, u32 *ibs,
@@ -146,6 +143,8 @@ u32 *kgsl_bus_get_table(struct platform_device *pdev,
 	u32 *levels;
 	int i, num = of_property_count_elems_of_size(pdev->dev.of_node,
 		name, sizeof(u32));
+
+	*count = 0;
 
 	/* If the bus wasn't specified, then build a static table */
 	if (num <= 0)

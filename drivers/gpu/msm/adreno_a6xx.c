@@ -1200,6 +1200,15 @@ int a6xx_rb_start(struct adreno_device *adreno_dev)
 		}
 	}
 
+	/*
+	 * Secure firmware setup may replace the CP-to-SMMU aperture routing.
+	 * Re-program the aperture before submitting user context commands.
+	 */
+	ret = kgsl_set_smmu_aperture(device,
+				     &KGSL_IOMMU(device)->user_context);
+	if (ret)
+		return ret;
+
 	return a6xx_post_start(adreno_dev);
 }
 

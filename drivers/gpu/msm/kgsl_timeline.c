@@ -79,7 +79,7 @@ struct dma_fence *kgsl_timelines_to_fence_array(struct kgsl_device *device,
 	}
 
 	array = dma_fence_array_create(count, fences,
-		dma_fence_context_alloc(1), 0, any);
+		dma_fence_context_alloc(1), 0);
 
 	if (array)
 		return &array->base;
@@ -195,8 +195,7 @@ static bool timeline_fence_signaled(struct dma_fence *fence)
 {
 	struct kgsl_timeline_fence *f = to_timeline_fence(fence);
 
-	return !__dma_fence_is_later(fence->seqno, f->timeline->value,
-		fence->ops);
+	return !__dma_fence_is_later(fence, fence->seqno, f->timeline->value);
 }
 
 static bool timeline_fence_enable_signaling(struct dma_fence *fence)
@@ -235,8 +234,6 @@ static const struct dma_fence_ops timeline_fence_ops = {
 	.signaled = timeline_fence_signaled,
 	.release = timeline_fence_release,
 	.enable_signaling = timeline_fence_enable_signaling,
-	.timeline_value_str = timeline_get_value_str,
-	.use_64bit_seqno = true,
 };
 
 static void kgsl_timeline_add_fence(struct kgsl_timeline *timeline,
@@ -336,7 +333,7 @@ struct dma_fence *kgsl_timeline_fence_alloc(struct kgsl_timeline *timeline,
 		return ERR_PTR(-ENOENT);
 	}
 
-	dma_fence_init(&fence->base, &timeline_fence_ops,
+	dma_fence_init64(&fence->base, &timeline_fence_ops,
 		&timeline->lock, timeline->context, seqno);
 
 	INIT_LIST_HEAD(&fence->node);

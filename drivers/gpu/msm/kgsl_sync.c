@@ -42,12 +42,12 @@ static inline void add_hw_fence(struct kgsl_sync_fence *kfence)
 	 * If dma fence is not signaled then increment the refcount one more time.
 	 * This refcount will be put back when this dma fence gets signaled.
 	 */
-	spin_lock_irqsave(fence->lock, flags);
+	dma_fence_lock_irqsave(fence, flags);
 	if (!test_bit(DMA_FENCE_FLAG_SIGNALED_BIT, &fence->flags)) {
 		kref_get(&kfence->hw_refcount);
 		__set_bit(KGSL_FENCE_FLAG_SIGNAL_REFCOUNT, &kfence->flags);
 	}
-	spin_unlock_irqrestore(fence->lock, flags);
+	dma_fence_unlock_irqrestore(fence, flags);
 }
 
 #ifdef CONFIG_QCOM_KGSL_SYNX
@@ -209,7 +209,7 @@ static bool kgsl_is_input_hw_fence(struct dma_fence *fence)
 		test_bit(SYNX_NATIVE_FENCE_FLAG_ENABLED_BIT, &fence->flags) || is_kgsl_fence(fence);
 }
 
-#else
+#elif defined(CONFIG_QCOM_KGSL_HW_FENCE)
 
 #if (KERNEL_VERSION(6, 3, 0) <= LINUX_VERSION_CODE)
 #include <msm_hw_fence.h>
@@ -356,6 +356,61 @@ bool kgsl_hw_fence_signaled(struct dma_fence *fence)
 static bool kgsl_is_input_hw_fence(struct dma_fence *fence)
 {
 	return test_bit(MSM_HW_FENCE_FLAG_ENABLED_BIT, &fence->flags);
+}
+
+#else
+
+int kgsl_hw_fence_soccp_vote(bool pwr_on)
+{
+	return -EOPNOTSUPP;
+}
+
+int kgsl_hw_fence_init(struct kgsl_device *device)
+{
+	INIT_LIST_HEAD(&hw_fence_list);
+	spin_lock_init(&hw_fence_list_lock);
+	return -EOPNOTSUPP;
+}
+
+void kgsl_hw_fence_close(struct kgsl_device *device)
+{
+}
+
+void kgsl_hw_fence_populate_md(struct kgsl_device *device, struct kgsl_memdesc *md)
+{
+}
+
+int kgsl_hw_fence_create(struct kgsl_device *device, struct kgsl_sync_fence *kfence)
+{
+	return -EOPNOTSUPP;
+}
+
+int kgsl_hw_fence_add_waiter(struct kgsl_device *device, struct dma_fence *fence, u32 *hash_index)
+{
+	return -EOPNOTSUPP;
+}
+
+bool kgsl_hw_fence_tx_slot_available(struct kgsl_device *device, u32 pending_hw_fence_count)
+{
+	return false;
+}
+
+void _hw_fence_destroy(struct kgsl_sync_fence *kfence)
+{
+}
+
+void kgsl_hw_fence_trigger_cpu(struct kgsl_device *device, struct kgsl_sync_fence *kfence)
+{
+}
+
+bool kgsl_hw_fence_signaled(struct dma_fence *fence)
+{
+	return false;
+}
+
+static bool kgsl_is_input_hw_fence(struct dma_fence *fence)
+{
+	return false;
 }
 
 #endif
@@ -760,9 +815,6 @@ static const struct dma_fence_ops kgsl_sync_fence_ops = {
 	.signaled = kgsl_sync_fence_has_signaled,
 	.wait = dma_fence_default_wait,
 	.release = kgsl_sync_fence_release,
-
-	.fence_value_str = kgsl_sync_fence_value_str,
-	.timeline_value_str = kgsl_sync_timeline_value_str,
 };
 
 static void kgsl_sync_fence_callback(struct dma_fence *fence,
@@ -775,7 +827,7 @@ static void kgsl_sync_fence_callback(struct dma_fence *fence,
 
 bool is_kgsl_fence(struct dma_fence *f)
 {
-	if (f->ops == &kgsl_sync_fence_ops)
+	if (rcu_access_pointer(f->ops) == &kgsl_sync_fence_ops)
 		return true;
 
 	return false;
@@ -855,14 +907,15 @@ static void kgsl_count_hw_fences(struct kgsl_drawobj_sync_event *event, struct d
 
 void kgsl_get_fence_name(struct dma_fence *f, char *name, u32 max_size)
 {
-	int len = scnprintf(name, max_size, "%s %s", f->ops->get_driver_name(f),
-			f->ops->get_timeline_name(f));
+	const char __rcu *driver;
+	const char __rcu *timeline;
 
-	if (f->ops->fence_value_str) {
-		len += scnprintf(name + len, max_size - len, ": ");
-		f->ops->fence_value_str(f, name + len, max_size - len);
-	}
-
+	rcu_read_lock();
+	driver = dma_fence_driver_name(f);
+	timeline = dma_fence_timeline_name(f);
+	scnprintf(name, max_size, "%s %s: %llu", rcu_dereference(driver),
+		  rcu_dereference(timeline), f->seqno);
+	rcu_read_unlock();
 }
 void kgsl_get_fence_info(struct kgsl_drawobj_sync_event *event)
 {
@@ -1308,7 +1361,5 @@ static const struct dma_fence_ops kgsl_syncsource_fence_ops = {
 	.enable_signaling = kgsl_syncsource_enable_signaling,
 	.wait = dma_fence_default_wait,
 	.release = kgsl_syncsource_fence_release,
-
-	.fence_value_str = kgsl_syncsource_fence_value_str,
 };
 

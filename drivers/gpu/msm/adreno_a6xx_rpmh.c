@@ -163,7 +163,7 @@ static int build_bw_table(struct adreno_device *adreno_dev)
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
 	struct rpmh_bw_votes *ddr, *cnoc = NULL;
 	u32 *cnoc_table;
-	u32 count;
+	u32 count = 0;
 	int ret;
 
 	ddr = adreno_rpmh_build_bw_votes(adreno_ddr_bcms, ARRAY_SIZE(adreno_ddr_bcms),
@@ -175,12 +175,14 @@ static int build_bw_table(struct adreno_device *adreno_dev)
 	cnoc_table = kgsl_bus_get_table(device->pdev, "qcom,bus-table-cnoc",
 		&count);
 
-	if (count > 0)
-		cnoc = adreno_rpmh_build_bw_votes(adreno_cnoc_bcms,
-			ARRAY_SIZE(adreno_cnoc_bcms), cnoc_table, count, 0, 0,
-			adreno_dev->gmu_ab);
+	if (!IS_ERR(cnoc_table)) {
+		if (count > 0)
+			cnoc = adreno_rpmh_build_bw_votes(adreno_cnoc_bcms,
+				ARRAY_SIZE(adreno_cnoc_bcms), cnoc_table, count,
+				0, 0, adreno_dev->gmu_ab);
 
-	kfree(cnoc_table);
+		kfree(cnoc_table);
+	}
 
 	if (IS_ERR(cnoc)) {
 		adreno_rpmh_free_bw_votes(ddr);

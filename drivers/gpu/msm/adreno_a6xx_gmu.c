@@ -607,6 +607,8 @@ void a6xx_gmu_disable_gdsc(struct adreno_device *adreno_dev)
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
 
+	kgsl_mmu_disable_clk(&device->mmu);
+
 	/* ADRENO_QUIRK_CX_GDSC quirk is not supported for genpd */
 	WARN_ON_ONCE(pwr->gmu_cx_pd && ADRENO_QUIRK(adreno_dev, ADRENO_QUIRK_CX_GDSC));
 
@@ -2256,6 +2258,7 @@ static void a6xx_gmu_force_first_boot(struct kgsl_device *device)
 
 	if (gmu->pdc_cfg_base) {
 		kgsl_pwrctrl_enable_cx_gdsc(device);
+		kgsl_mmu_enable_clk(&device->mmu);
 		gmu_core_enable_clks(device, 0);
 
 		val = __raw_readl(gmu->pdc_cfg_base + (PDC_GPU_ENABLE_PDC << 2));
@@ -2288,6 +2291,9 @@ static int a6xx_gmu_first_boot(struct adreno_device *adreno_dev)
 	ret = kgsl_pwrctrl_enable_cx_gdsc(device);
 	if (ret)
 		return ret;
+
+	/* Hold native adreno_smmu active while GPU/GMU is powered on. */
+	kgsl_mmu_enable_clk(&device->mmu);
 
 	ret = gmu_core_enable_clks(device, 0);
 	if (ret)
@@ -2393,6 +2399,8 @@ static int a6xx_gmu_boot(struct adreno_device *adreno_dev)
 	ret = kgsl_pwrctrl_enable_cx_gdsc(device);
 	if (ret)
 		return ret;
+
+	kgsl_mmu_enable_clk(&device->mmu);
 
 	ret = gmu_core_enable_clks(device, 0);
 	if (ret)

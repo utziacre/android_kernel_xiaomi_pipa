@@ -23,10 +23,28 @@ static int a6xx_rb_pagetable_switch(struct adreno_device *adreno_dev,
 	if (pagetable == device->mmu.defaultpagetable)
 		return 0;
 
-	cmds[count++] = cp_type7_packet(CP_SMMU_TABLE_UPDATE, 3);
-	cmds[count++] = lower_32_bits(ttbr0);
-	cmds[count++] = upper_32_bits(ttbr0);
-	cmds[count++] = id;
+	if (adreno_is_a650(adreno_dev)) {
+		int cb_num = drawctxt ?
+			kgsl_mmu_pagetable_get_context_bank(pagetable,
+							    &drawctxt->base) : 0;
+
+		if (cb_num < 0)
+			cb_num = 0;
+
+		cmds[count++] = cp_type7_packet(CP_WAIT_FOR_IDLE, 0);
+		cmds[count++] = cp_type7_packet(CP_WAIT_FOR_ME, 0);
+
+		cmds[count++] = cp_type7_packet(CP_SMMU_TABLE_UPDATE, 4);
+		cmds[count++] = lower_32_bits(ttbr0);
+		cmds[count++] = upper_32_bits(ttbr0);
+		cmds[count++] = id;
+		cmds[count++] = cb_num;
+	} else {
+		cmds[count++] = cp_type7_packet(CP_SMMU_TABLE_UPDATE, 3);
+		cmds[count++] = lower_32_bits(ttbr0);
+		cmds[count++] = upper_32_bits(ttbr0);
+		cmds[count++] = id;
+	}
 
 	if (!ADRENO_FEATURE(adreno_dev, ADRENO_APRIV)) {
 		cmds[count++] = cp_type7_packet(CP_WAIT_FOR_IDLE, 0);
@@ -49,6 +67,9 @@ static int a6xx_rb_pagetable_switch(struct adreno_device *adreno_dev,
 		cmds[count++] = cp_type7_packet(CP_WAIT_FOR_ME, 0);
 		cmds[count++] = cp_type4_packet(A6XX_CP_MISC_CNTL, 1);
 		cmds[count++] = 0;
+	} else if (adreno_is_a650(adreno_dev)) {
+		cmds[count++] = cp_type7_packet(CP_WAIT_FOR_ME, 0);
+		cmds[count++] = cp_type7_packet(CP_WAIT_FOR_IDLE, 0);
 	}
 
 	return count;
@@ -62,7 +83,7 @@ static int a6xx_rb_context_switch(struct adreno_device *adreno_dev,
 		adreno_drawctxt_get_pagetable(drawctxt);
 	struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 	int count = 0;
-	u32 cmds[41];
+	u32 cmds[48];
 
 	if (adreno_drawctxt_get_pagetable(rb->drawctxt_active) != pagetable) {
 

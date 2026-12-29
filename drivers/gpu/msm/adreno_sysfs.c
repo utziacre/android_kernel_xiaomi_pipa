@@ -182,7 +182,7 @@ static int __dcvs_tuning_scm_entry(struct adreno_device *adreno_dev,
 	if (!mutex_trylock(&adreno_dev->dcvs_tuning_mutex))
 		return -EDEADLK;
 
-	ret = qcom_scm_kgsl_dcvs_tuning(mingap, penalty, numbusy);
+	ret = -EOPNOTSUPP;
 	if (ret == 0) {
 		*save = val;
 		trace_adreno_dcvs_tuning(param,

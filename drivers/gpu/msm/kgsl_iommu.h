@@ -186,6 +186,8 @@ struct kgsl_iommu {
 	struct kgsl_memdesc *smmu_info;
 	/** @pdev: Pointer to the platform device for the IOMMU device */
 	struct platform_device *pdev;
+	/** @native_dev: Native arm-smmu device backing adreno_smmu */
+	struct device *native_dev;
 	/**
 	 * @ppt_active: Set when the first per process pagetable is created.
 	 * This is used to warn when global buffers are created that might not
@@ -221,7 +223,9 @@ struct kgsl_iommu_pt {
 	u64 ttbr0;
 
 	struct io_pgtable_ops *pgtbl_ops;
-	struct qcom_io_pgtable_info info;
+	struct io_pgtable_cfg cfg;
+	const struct iommu_flush_ops *native_tlb;
+	const void *native_cookie;
 };
 
 /**

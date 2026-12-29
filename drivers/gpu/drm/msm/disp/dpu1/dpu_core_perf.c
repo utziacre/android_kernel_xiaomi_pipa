@@ -12,6 +12,9 @@
 #include <linux/clk.h>
 #include <linux/bitmap.h>
 
+#include <drm/drm_framebuffer.h>
+#include <drm/drm_writeback.h>
+
 #include "dpu_kms.h"
 #include "dpu_trace.h"
 #include "dpu_crtc.h"
@@ -58,15 +61,39 @@ u64 dpu_core_perf_adjusted_mode_clk(u64 mode_clk_rate,
  * Return: returns aggregated BW for all planes in crtc.
  */
 static u64 _dpu_core_perf_calc_bw(const struct dpu_perf_cfg *perf_cfg,
-		struct drm_crtc_state *state)
+		struct drm_crtc *crtc, struct drm_crtc_state *state)
 {
+	struct drm_connector *connector;
+	struct drm_connector_state *conn_state;
 	struct drm_plane *plane;
 	const struct drm_plane_state *plane_state;
+	int i, p;
 	u64 crtc_plane_bw = 0;
 	u32 bw_factor;
 
 	drm_atomic_crtc_state_for_each_plane_state(plane, plane_state, state)
 		crtc_plane_bw += to_dpu_plane_state(plane_state)->plane_fetch_bw;
+
+	if (state && state->state) {
+		for_each_new_connector_in_state(state->state, connector, conn_state, i) {
+			struct drm_framebuffer *fb;
+			u64 frame_bytes = 0;
+
+			if (connector->connector_type != DRM_MODE_CONNECTOR_WRITEBACK ||
+			    conn_state->crtc != crtc || !conn_state->writeback_job)
+				continue;
+
+			fb = conn_state->writeback_job->fb;
+			if (!fb)
+				continue;
+
+			for (p = 0; p < fb->format->num_planes; p++)
+				frame_bytes += (u64)fb->pitches[p] *
+					drm_format_info_plane_height(fb->format, fb->height, p);
+
+			crtc_plane_bw += frame_bytes * drm_mode_vrefresh(&state->adjusted_mode);
+		}
+	}
 
 	bw_factor = perf_cfg->bw_inefficiency_factor;
 	if (bw_factor) {
@@ -126,7 +153,7 @@ static void _dpu_core_perf_calc_crtc(const struct dpu_core_perf *core_perf,
 		return;
 	}
 
-	perf->bw_ctl = _dpu_core_perf_calc_bw(perf_cfg, state);
+	perf->bw_ctl = _dpu_core_perf_calc_bw(perf_cfg, crtc, state);
 	perf->max_per_pipe_ib = perf_cfg->min_dram_ib;
 	perf->core_clk_rate = _dpu_core_perf_calc_clk(perf_cfg, crtc, state);
 	DRM_DEBUG_ATOMIC(

@@ -485,6 +485,8 @@ void drm_writeback_queue_job(struct drm_writeback_connector *wb_connector,
 
 	job = conn_state->writeback_job;
 	conn_state->writeback_job = NULL;
+	if (!job)
+		return;
 
 	spin_lock_irqsave(&wb_connector->job_lock, flags);
 	list_add_tail(&job->list_entry, &wb_connector->job_queue);

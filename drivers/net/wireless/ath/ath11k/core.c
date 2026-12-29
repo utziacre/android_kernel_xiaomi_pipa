@@ -1328,6 +1328,11 @@ static int ath11k_core_resume_default(struct ath11k_base *ab)
 		}
 	}
 
+	ret = ath11k_reg_update_chan_list(ar, false);
+	if (ret)
+		ath11k_warn(ab, "failed to update scan channel list during resume: %d\n",
+			    ret);
+
 	ret = ath11k_dp_rx_pktlog_start(ab);
 	if (ret)
 		ath11k_warn(ab, "failed to start rx pktlog during resume: %d\n",

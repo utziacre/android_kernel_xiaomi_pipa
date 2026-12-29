@@ -221,10 +221,11 @@ void ath11k_thermal_unregister(struct ath11k_base *ab)
 	for (i = 0; i < ab->num_radios; i++) {
 		pdev = &ab->pdevs[i];
 		ar = pdev->ar;
-		if (!ar)
+		if (!ar || !ar->thermal.cdev)
 			continue;
 
 		sysfs_remove_link(&ar->hw->wiphy->dev.kobj, "cooling_device");
 		thermal_cooling_device_unregister(ar->thermal.cdev);
+		ar->thermal.cdev = NULL;
 	}
 }

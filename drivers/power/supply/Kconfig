@@ -1211,6 +1211,14 @@ config CHARGER_BQ2597X_PIPA
 	  NU2105 2:1 charge pump driver for Xiaomi Pad 6 (pipa) USB-PD PPS
 	  fast charging.
 
+config WIRELESS_NU1665_PIPA
+	tristate "Xiaomi Pad 6 NuVolta RX1665 magnetic stylus wireless charger"
+	depends on I2C
+	select REGMAP_I2C
+	help
+	  Say Y here to enable the NuVolta RX1665 reverse wireless charging
+	  driver for the Xiaomi Smart Pen Gen 2 on Xiaomi Pad 6 (pipa).
+
 config BATTERY_PIPA_FG_MONITOR
 	tristate "Xiaomi Pad 6 PM8150B read-only fuel gauge and SMB5 telemetry"
 	depends on MFD_SPMI_PMIC

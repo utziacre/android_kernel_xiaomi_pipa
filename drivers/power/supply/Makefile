@@ -136,4 +136,5 @@ obj-$(CONFIG_FUEL_GAUGE_MM8013)	+= mm8013.o
 obj-$(CONFIG_MACSMC_POWER)	+= macsmc-power.o
 obj-$(CONFIG_CHARGER_MAX77759)	+= max77759_charger.o
 obj-$(CONFIG_CHARGER_BQ2597X_PIPA)	+= bq2597x_pipa.o
+obj-$(CONFIG_WIRELESS_NU1665_PIPA)	+= nu1665_pipa.o
 obj-$(CONFIG_BATTERY_PIPA_FG_MONITOR) += pipa_fg_monitor.o

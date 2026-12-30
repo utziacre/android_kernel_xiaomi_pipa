@@ -830,7 +830,26 @@ static int ufs_qcom_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 		ufshcd_readl(hba, UFS_MEM_ICE_CFG);
 	}
 
-	return ufs_qcom_ice_resume(host);
+	err = ufs_qcom_ice_resume(host);
+	if (err)
+		return err;
+
+#ifdef CONFIG_SCSI_UFS_CRYPTO
+	/*
+	 * If UFS_PHY_GDSC collapsed during system suspend while the link stayed
+	 * in Hibern8 (e.g. if spm_lvl was overridden below UFS_PM_LVL_5), ICE
+	 * loses its hardware keyslots and ufshcd_reset_and_restore() will not
+	 * run. Re-enable ICE and reprogram all keyslots before any encrypted I/O.
+	 */
+	if (pm_op == UFS_SYSTEM_PM && !ufs_qcom_is_link_off(hba) &&
+	    (hba->caps & UFSHCD_CAP_CRYPTO)) {
+		ufs_qcom_ice_enable(host);
+		ufs_qcom_config_ice_allocator(host);
+		blk_crypto_reprogram_all_keys(&hba->crypto_profile);
+	}
+#endif
+
+	return 0;
 }
 
 static int ufs_qcom_fw_managed_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op,
@@ -3008,6 +3027,10 @@ static const struct ufs_qcom_drvdata ufs_qcom_milos_drvdata = {
 	.no_phy_retention = true,
 };
 
+static const struct ufs_qcom_drvdata ufs_qcom_sm8250_drvdata = {
+	.no_phy_retention = true,
+};
+
 static const struct ufs_qcom_drvdata ufs_qcom_sm8550_drvdata = {
 	.quirks = UFSHCD_QUIRK_BROKEN_LSDBS_CAP,
 	.no_phy_retention = true,
@@ -3020,6 +3043,7 @@ static const struct ufs_qcom_drvdata ufs_qcom_sa8255p_drvdata = {
 static const struct of_device_id ufs_qcom_of_match[] __maybe_unused = {
 	{ .compatible = "qcom,ufshc" },
 	{ .compatible = "qcom,milos-ufshc", .data = &ufs_qcom_milos_drvdata },
+	{ .compatible = "qcom,sm8250-ufshc", .data = &ufs_qcom_sm8250_drvdata },
 	{ .compatible = "qcom,sm8550-ufshc", .data = &ufs_qcom_sm8550_drvdata },
 	{ .compatible = "qcom,sm8650-ufshc", .data = &ufs_qcom_sm8550_drvdata },
 	{ .compatible = "qcom,sa8255p-ufshc", .data = &ufs_qcom_sa8255p_drvdata },

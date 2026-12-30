@@ -12,6 +12,7 @@
 #define __DRIVERS_USB_DWC3_CORE_H
 
 #include <linux/device.h>
+#include <linux/pm_wakeup.h>
 #include <linux/spinlock.h>
 #include <linux/mutex.h>
 #include <linux/ioport.h>
@@ -1439,6 +1440,7 @@ struct dwc3 {
 	unsigned		wakeup_configured:1;
 	unsigned		suspended:1;
 	unsigned		susphy_state:1;
+	unsigned		wake_locked:1;
 
 	u16			imod_interval;
 
@@ -1672,6 +1674,23 @@ static inline void dwc3_pre_run_stop(struct dwc3 *dwc, bool is_on)
 {
 	if (dwc->glue_ops && dwc->glue_ops->pre_run_stop)
 		dwc->glue_ops->pre_run_stop(dwc, is_on);
+}
+
+static inline void dwc3_gadget_update_wake_lock(struct dwc3 *dwc, bool hold)
+{
+	lockdep_assert_held(&dwc->lock);
+
+	if (hold) {
+		if (!dwc->wake_locked) {
+			dwc->wake_locked = true;
+			pm_stay_awake(dwc->dev);
+		}
+	} else {
+		if (dwc->wake_locked) {
+			dwc->wake_locked = false;
+			pm_relax(dwc->dev);
+		}
+	}
 }
 
 #if IS_ENABLED(CONFIG_USB_DWC3_HOST) || IS_ENABLED(CONFIG_USB_DWC3_DUAL_ROLE)

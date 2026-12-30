@@ -468,6 +468,14 @@ static int dwc3_usb_role_switch_set(struct usb_role_switch *sw,
 		break;
 	}
 
+	if (role != USB_ROLE_DEVICE) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&dwc->lock, flags);
+		dwc3_gadget_update_wake_lock(dwc, false);
+		spin_unlock_irqrestore(&dwc->lock, flags);
+	}
+
 	dwc3_pre_set_role(dwc, role);
 	dwc3_set_mode(dwc, mode);
 	return 0;

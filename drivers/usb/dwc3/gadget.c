@@ -2731,11 +2731,13 @@ static int dwc3_gadget_soft_disconnect(struct dwc3 *dwc)
 
 	spin_lock_irqsave(&dwc->lock, flags);
 	if (!dwc->pullups_connected) {
+		dwc3_gadget_update_wake_lock(dwc, false);
 		spin_unlock_irqrestore(&dwc->lock, flags);
 		return 0;
 	}
 
 	dwc->connected = false;
+	dwc3_gadget_update_wake_lock(dwc, false);
 
 	/*
 	 * Attempt to end pending SETUP status phase, and not wait for the
@@ -3078,15 +3080,20 @@ static int dwc3_gadget_stop(struct usb_gadget *g)
 	struct dwc3		*dwc = gadget_to_dwc(g);
 	unsigned long		flags;
 
-	if (dwc->sys_wakeup)
-		device_wakeup_disable(dwc->sysdev);
-
 	spin_lock_irqsave(&dwc->lock, flags);
 	dwc->gadget_driver	= NULL;
 	dwc->max_cfg_eps = 0;
+	dwc3_gadget_update_wake_lock(dwc, false);
 	spin_unlock_irqrestore(&dwc->lock, flags);
 
 	free_irq(dwc->irq_gadget, dwc->ev_buf);
+
+	spin_lock_irqsave(&dwc->lock, flags);
+	dwc3_gadget_update_wake_lock(dwc, false);
+	spin_unlock_irqrestore(&dwc->lock, flags);
+
+	if (dwc->sys_wakeup)
+		device_wakeup_disable(dwc->sysdev);
 
 	return 0;
 }
@@ -4155,6 +4162,7 @@ static void dwc3_gadget_disconnect_interrupt(struct dwc3 *dwc)
 	dwc3_gadget_dctl_write_safe(dwc, reg);
 
 	dwc->connected = false;
+	dwc3_gadget_update_wake_lock(dwc, false);
 
 	dwc3_disconnect_gadget(dwc);
 
@@ -4241,6 +4249,7 @@ static void dwc3_gadget_reset_interrupt(struct dwc3 *dwc)
 	 */
 	dwc3_stop_active_transfers(dwc);
 	dwc->connected = true;
+	dwc3_gadget_update_wake_lock(dwc, true);
 
 	reg = dwc3_readl(dwc, DWC3_DCTL);
 	reg &= ~DWC3_DCTL_TSTCTRL_MASK;
@@ -4973,11 +4982,17 @@ EXPORT_SYMBOL_GPL(dwc3_gadget_init);
 
 void dwc3_gadget_exit(struct dwc3 *dwc)
 {
+	unsigned long flags;
+
 	if (!dwc->gadget)
 		return;
 
 	cancel_work_sync(&dwc->err_recovery_work);
 	mutex_destroy(&dwc->connect_mutex);
+
+	spin_lock_irqsave(&dwc->lock, flags);
+	dwc3_gadget_update_wake_lock(dwc, false);
+	spin_unlock_irqrestore(&dwc->lock, flags);
 	dwc3_enable_susphy(dwc, true);
 	usb_del_gadget(dwc->gadget);
 	dwc3_gadget_free_endpoints(dwc);

@@ -280,31 +280,31 @@ gpio_set_show(struct device *dev, struct device_attribute *attr,char *buf)
 static ssize_t
 gpio_set_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
 {
-    int gpio_pin;
-    int gpio_value;
+    unsigned int gpio_pin = 0;
+    unsigned int gpio_value = 0;
     char delim[] = " ";
-    char* str = kstrdup(buf,GFP_KERNEL);
-    char* token = NULL;
+    char *orig = kstrdup(buf, GFP_KERNEL);
+    char *str = orig;
+    char *token = NULL;
 
-    if(!str)
+    if (!orig)
         return count;
 
-    dbgprint(DEBUG_LEVEL,"gpio set %s\n",str);
+    dbgprint(DEBUG_LEVEL, "gpio set %s\n", orig);
 
-    token=strsep(&str, delim);
-    if(token != NULL)
-        kstrtouint(token,10,&gpio_pin);
+    token = strsep(&str, delim);
+    if (token && kstrtouint(token, 10, &gpio_pin))
+        gpio_pin = 0;
 
-    token=strsep(&str, delim);
-    if(token != NULL)
-        kstrtouint(token,10,&gpio_value);
+    token = strsep(&str, delim);
+    if (token && kstrtouint(token, 10, &gpio_value))
+        gpio_value = 0;
 
-    dbgprint(DEBUG_LEVEL,"gpio set %d %d\n",gpio_pin,gpio_value);
+    dbgprint(DEBUG_LEVEL, "gpio set %u %u\n", gpio_pin, gpio_value);
 
-    if(str)
-        kfree(str);
+    kfree(orig);
 
-    Nanosic_GPIO_set(gpio_pin,gpio_value > 0 ? true : false);
+    Nanosic_GPIO_set(gpio_pin, gpio_value > 0);
 
     return count;
 }

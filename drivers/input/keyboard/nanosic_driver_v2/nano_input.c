@@ -255,12 +255,9 @@ Nanosic_input_create(struct nano_input_create_dev* ev)
         return NULL;
     }
 
-    strncpy(hid->name, ev->name, 127);
-    hid->name[127] = 0;
-    strncpy(hid->phys, ev->phys, 63);
-    hid->phys[63] = 0;
-    strncpy(hid->uniq, ev->uniq, 63);
-    hid->uniq[63] = 0;
+    strscpy(hid->name, ev->name, sizeof(hid->name));
+    strscpy(hid->phys, ev->phys, sizeof(hid->phys));
+    strscpy(hid->uniq, ev->uniq, sizeof(hid->uniq));
 
     hid->ll_driver = &Nanosic_hid_ll_driver;
     hid->bus = ev->bus;

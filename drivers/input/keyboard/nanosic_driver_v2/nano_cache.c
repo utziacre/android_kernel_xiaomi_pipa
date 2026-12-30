@@ -1,4 +1,4 @@
-﻿/** ***************************************************************************
+/** ***************************************************************************
  * @file nano_cache.c
  *
  * @brief implent nanosic cache input and delay to send input system
@@ -98,7 +98,7 @@ Nanosic_cache_put(void)
     }
 
     if(timer_pending(&input_cache->cache_timer))
-        del_timer_sync(&input_cache->cache_timer);
+        timer_delete_sync(&input_cache->cache_timer);
 
     spin_lock(&input_cache->cache_spinlock);
 
@@ -172,11 +172,7 @@ Nanosic_cache_init(void)
     input_cache->cache_write_pos = 0;
     input_cache->cache_cnt = 0;
     spin_lock_init(&input_cache->cache_spinlock);
-#if LINUX_VERSION_CODE < KERNEL_VERSION(4,14,0)
-    setup_timer(&input_cache->cache_timer, Nanosic_cache_expire, 0);
-#else
     timer_setup(&input_cache->cache_timer, Nanosic_cache_expire, 0);
-#endif
 	dbgprint(INFO_LEVEL,"cache init ok\n");
 
     return 0;
@@ -193,9 +189,7 @@ Nanosic_cache_release(void)
 {
     input_cache_t* input_cache = &gInputCache;
 
-    if(timer_pending(&input_cache->cache_timer)){
-        del_timer(&input_cache->cache_timer);
-    }
+    timer_delete_sync(&input_cache->cache_timer);
 	dbgprint(INFO_LEVEL,"cache release ok\n");
 	return 0;
 }

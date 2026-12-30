@@ -1,4 +1,4 @@
-﻿/** ***************************************************************************
+/** ***************************************************************************
  * @file nano_timer.c
  *
  * @brief nanosic timer file
@@ -40,7 +40,7 @@ static struct timer_data_t {
 static
 void Nanosic_timer_handler(struct timer_list *t)
 {
-    struct timer_data_t *timer_data_p = from_timer(timer_data_p, t, gTimer);
+    struct timer_data_t *timer_data_p = timer_container_of(timer_data_p, t, gTimer);
     struct nano_i2c_client* i2c_client =timer_data_p->i2c_client;
     //dbgprint(ERROR_LEVEL,"liuyx: Nanosic_timer_handler\n");
     timer_data.gTimer.expires = jiffies + HEARTBEAT * HZ/1000;   /* HZ/1000 表示 ms*/
@@ -78,9 +78,6 @@ void Nanosic_timer_register(struct nano_i2c_client* i2c_client)
 void Nanosic_timer_release(void)
 {
     dbgprint(ERROR_LEVEL,"liuyx: Nanosic_timer_release\n");
-    if(timer_pending(&timer_data.gTimer))
-    {
-        del_timer(&timer_data.gTimer);
-    }
+    timer_delete_sync(&timer_data.gTimer);
 }
 

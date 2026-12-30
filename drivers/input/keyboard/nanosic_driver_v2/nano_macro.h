@@ -1,4 +1,4 @@
-﻿/** ***************************************************************************
+/** ***************************************************************************
  * @file nano_macro.h
  *
  */
@@ -10,13 +10,11 @@
 #include <linux/slab.h>
 #include <linux/version.h>
 #include <linux/delay.h>
-#include <linux/gpio.h>
+#include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/input.h>
 #include <linux/input/mt.h>
 #include <linux/timer.h>
-#include <linux/timex.h>
-#include <linux/rtc.h>
 
 /*SDK版本号*/
 #define DRV_VERSION  "1.3.3"
@@ -81,6 +79,7 @@ struct nano_i2c_client{
     handler_workqueue func; 	/*i2c read function*/
     atomic_t i2c_read_count;  	/*i2c读次数*/
     atomic_t i2c_error_count; 	/*错误包数*/
+    struct i2c_adapter *adapter;
     int  i2c_bus_id;        	/*I2C bus id*/
     int  i2c_slave_addr;    	/*I2C slave device address*/
     int  irqno;
@@ -90,7 +89,7 @@ struct nano_i2c_client{
     struct mutex write_mutex;
     struct device *dev;
     struct input_dev *input_dev;
-    struct spinlock input_report_lock;
+    spinlock_t input_report_lock;
 };
 
 /*input数据包类型*/
@@ -138,25 +137,16 @@ extern int debuglevel;
 
 #undef dbgprint
 #undef dbgmsg
-#define dbgprint(__level, __format,__args...)   \
-do {                                           \
-    if ((int)debuglevel >= (int)__level) {\
-        struct timex  txc;\
-        struct rtc_time tm;\
-        do_gettimeofday(&(txc.time));\
-        txc.time.tv_sec -= sys_tz.tz_minuteswest * 60;\
-        rtc_time_to_tm(txc.time.tv_sec,&tm);\
-        switch((int)debuglevel) {      \
-            case 0: \
-            case 1: \
-            case 2:  printk("[%02d:%02d:%02d.%03zu] <2>" DRV_TOKEN ": " __format , tm.tm_hour, tm.tm_min, tm.tm_sec, txc.time.tv_usec/1000, ##__args); break; \
-            case 3:  printk("[%02d:%02d:%02d.%03zu] <3>" DRV_TOKEN ": " __format , tm.tm_hour, tm.tm_min, tm.tm_sec, txc.time.tv_usec/1000, ##__args); break; \
-            case 4:  printk("[%02d:%02d:%02d.%03zu] <4>" DRV_TOKEN ": " __format , tm.tm_hour, tm.tm_min, tm.tm_sec, txc.time.tv_usec/1000, ##__args); break; \
-            case 5:  printk("[%02d:%02d:%02d.%03zu] <5>" DRV_TOKEN ": " __format , tm.tm_hour, tm.tm_min, tm.tm_sec, txc.time.tv_usec/1000, ##__args); break; \
-            case 6:  printk("[%02d:%02d:%02d.%03zu] <6>" DRV_TOKEN ": " __format , tm.tm_hour, tm.tm_min, tm.tm_sec, txc.time.tv_usec/1000, ##__args); break; \
-            default: printk("[%02d:%02d:%02d.%03zu] <7>" DRV_TOKEN ": " __format , tm.tm_hour, tm.tm_min, tm.tm_sec, txc.time.tv_usec/1000, ##__args); break; \
-        } \
-    }\
+#define dbgprint(__level, __format, __args...) \
+do { \
+    if ((int)debuglevel >= (int)__level) { \
+        if ((int)__level <= ERROR_LEVEL) \
+            pr_err(DRV_TOKEN ": " __format, ##__args); \
+        else if ((int)__level <= INFO_LEVEL) \
+            pr_info(DRV_TOKEN ": " __format, ##__args); \
+        else \
+            pr_debug(DRV_TOKEN ": " __format, ##__args); \
+    } \
 } while (0)
 
 #ifdef DEBUG
@@ -195,10 +185,10 @@ static inline void rawdata_show(const char* descp,char* buf , size_t size)
 	int i=0;
 	char display[300]={0};
 
-    if(!descp)
+    if (!descp)
         return;
 
-	strcat(display,"[[[");
+    strcat(display, "[[[");
 	for (i = 0; i < (size>15?15:size); i++){
 		char  str[4]={0};
 		snprintf(str,sizeof(str),"%02X",buf[i]);
@@ -226,9 +216,8 @@ extern int  Nanosic_i2c_write(struct nano_i2c_client* i2c_client,void *buf, size
 extern int  Nanosic_i2c_parse(char* data, size_t datalen);
 extern int  Nanosic_i2c_read_handler(void* data);
 extern struct nano_i2c_client*
-            Nanosic_i2c_register(int irqno,u32 irq_flags,int i2c_bus_id, int i2c_slave_addr);
+            Nanosic_i2c_register(struct i2c_client *client, int irqno, u32 irq_flags);
 extern void Nanosic_i2c_release(struct nano_i2c_client* i2c_client);
-extern int  Nanosic_i2c_detect(struct i2c_client *client, struct i2c_board_info *info);
 extern int  Nanosic_i2c_read_version(struct i2c_client *client);
 extern irqreturn_t
             Nanosic_i2c_irq(int irq, void *dev_id);
@@ -236,12 +225,13 @@ extern int  Nanosic_input_register(void);
 extern int  Nanosic_input_release(void);
 extern int  Nanosic_input_write(EM_PacketType type ,void *buf, size_t len);
 extern int  Nanosic_GPIO_recovery(struct nano_i2c_client* client , char* data, int datalen);
-extern int  Nanosic_GPIO_register(int vdd_pin, int reset_pin, int status_pin, int irq_pin,int sleep_pin);
-extern int  Nanosic_Hall_notify(int hall_n_pin, int hall_s_pin);
+extern int  Nanosic_GPIO_register(struct device *dev);
+extern int  Nanosic_Hall_notify(void);
 extern int  Nanosic_RequestGensor_notify(void);
 extern void Nanosic_GPIO_release(void);
 extern void Nanosic_GPIO_sleep(bool sleep);
-extern int  Nanosic_GPIO_irqget(void);
+extern int  Nanosic_GPIO_irqno(void);
+extern int  Nanosic_GPIO_irq_level(void);
 extern void Nanosic_GPIO_reset(void);
 extern void Nanosic_GPIO_set(int gpio_pin,bool gpio_level);
 extern void Nanosic_cache_expire(struct timer_list *t);
@@ -257,40 +247,10 @@ extern char gVers803x[21];
 extern char gVers176x[21];
 extern short gHallStatus;
 extern bool g_panel_status;
-extern int gpio_hall_n_pin;
-extern int gpio_hall_s_pin;
 extern int g_wakeup_irqno;
-
-#if 0
-extern void Nanosic_GPIO_set(bool status);
-#endif
 
 #define STREAM_TO_UINT8(u8, p)   {u8 = (unsigned char)(*(p)); (p) += 1;}
 #define STREAM_TO_UINT16(u16, p) {u16 = ((unsigned short)(*(p)) + (((unsigned short)(*((p) + 1))) << 8)); (p) += 2;}
 
-
-extern void Nanosic_GPIO_sleep(bool sleep);
-
-struct xiaomi_keyboard_data {
-    struct notifier_block drm_notif;
-    bool dev_pm_suspend;
-    int irq;
-    struct workqueue_struct *event_wq;
-    struct work_struct resume_work;
-    struct work_struct suspend_work;
-};
-
-static struct xiaomi_keyboard_data *mdata;
-
-__attribute__((unused)) static int xiaomi_keyboard_init(struct nano_i2c_client* i2c_client);
-__attribute__((unused)) static void keyboard_resume_work(struct work_struct *work);
-__attribute__((unused)) static void keyboard_suspend_work(struct work_struct *work);
-__attribute__((unused)) static int xiaomi_keyboard_pm_suspend(struct device *dev);
-__attribute__((unused)) static int xiaomi_keyboard_pm_resume(struct device *dev);
-__attribute__((unused)) static int xiaomi_keyboard_remove(void);
-__attribute__((unused)) static const struct dev_pm_ops xiaomi_keyboard_pm_ops;
-__attribute__((unused)) static int keyboard_drm_notifier_callback(struct notifier_block *self, unsigned long event, void *data);
-
-
-#endif /* _ALBRX_H_ */
+#endif /* _NANO_MACRO_H_ */
 

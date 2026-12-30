@@ -1,483 +1,391 @@
-﻿/** ***************************************************************************
- * @file nano_timer.c
- *
- * @brief nanosic timer file
- *
- * <em>Copyright (C) 2010, Nanosic, Inc.  All rights reserved.</em>
- * Author : Bin.yuan bin.yuan@nanosic.com
- * */
-
+// SPDX-License-Identifier: GPL-2.0-only
 /*
- * This software is licensed under the terms of the GNU General Public
- * License version 2, as published by the Free Software Foundation, and
- * may be copied, distributed, and modified under those terms.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- * GNU General Public License for more details.
- *
+ * Nanosic WN8030 GPIO and Hall state management (adapted to gpiod for Linux 6.18)
  */
 
-#include <linux/module.h>
-#include <linux/timer.h>
-#include <linux/jiffies.h>
+#include <linux/atomic.h>
 #include <linux/delay.h>
-#include <linux/gpio.h>
-#include "nano_macro.h"
+#include <linux/gpio/consumer.h>
+#include <linux/input.h>
 #include <linux/interrupt.h>
+#include <linux/jiffies.h>
+#include <linux/module.h>
+#include <linux/slab.h>
+#include <linux/timer.h>
+#include "nano_macro.h"
 
-static bool registered  = false;
-static int gpio_reset_pin = -1;
-static int gpio_status_pin = -1;
-static int gpio_vdd_pin = -1;
-static int gpio_irq_pin = -1;
-static int gpio_sleep_pin = -1;
-int gpio_hall_n_pin = -1;
-int gpio_hall_s_pin = -1;
-int g_wakeup_irqno  = -1;
+static bool registered;
+static struct gpio_desc *gpio_reset;
+static struct gpio_desc *gpio_status;
+static struct gpio_desc *gpio_vdd;
+static struct gpio_desc *gpio_irq;
+static struct gpio_desc *gpio_sleep;
 
-bool g_panel_status = false;/*1:on, 0:off*/
-#define SUPPORT_GPIO_SLEEP_FUNCTION
+int g_wakeup_irqno = -1;
+bool g_panel_status = true; /* 1: on, 0: off */
 
-/** ************************************************************************//**
- * @brief   Nanosic_i2c_irq
- *          GPIO 唤醒中断处理程序
- ** */
-irqreturn_t
-Nanosic_wakeup_irq(int irq, void *dev_id)
+/*
+ * Track SW_LID (Hall North, gpio110) and SW_TABLET_MODE (Hall South, gpio121)
+ * from gpio-keys without conflicting over GPIO ownership. Active-low Hall
+ * sensors read 0 when triggered (switch == 1) and 1 when idle (switch == 0).
+ */
+static atomic_t g_hall_n_level = ATOMIC_INIT(1);
+static atomic_t g_hall_s_level = ATOMIC_INIT(1);
+static bool hall_handler_registered;
+
+static void nanosic_hall_event(struct input_handle *handle,
+			       unsigned int type, unsigned int code, int value)
 {
-    if(g_panel_status == false && gI2c_client != NULL){
-        pm_wakeup_event(gI2c_client->dev, 1000);
+	if (type != EV_SW)
+		return;
+	if (code == SW_LID)
+		atomic_set(&g_hall_n_level, value ? 0 : 1);
+	else if (code == SW_TABLET_MODE)
+		atomic_set(&g_hall_s_level, value ? 0 : 1);
+}
 
-        spin_lock(&gI2c_client->input_report_lock);
+static int nanosic_hall_connect(struct input_handler *handler,
+				struct input_dev *dev,
+				const struct input_device_id *id)
+{
+	struct input_handle *handle;
+	int ret;
 
-        input_report_key(gI2c_client->input_dev,KEY_WAKEUP,1);
-        input_sync(gI2c_client->input_dev);
-        input_report_key(gI2c_client->input_dev,KEY_WAKEUP,0);
-        input_sync(gI2c_client->input_dev);
+	/* Ignore our own wakeup input_dev */
+	if (dev->name && !strcmp(dev->name, "xiaomi keyboard WakeUp"))
+		return -ENODEV;
 
-        spin_unlock(&gI2c_client->input_report_lock);
-        dbgprint(ERROR_LEVEL,"Nanosic_wakeup_irq wakeup panel\n");
-    }
+	handle = kzalloc(sizeof(*handle), GFP_KERNEL);
+	if (!handle)
+		return -ENOMEM;
+
+	handle->dev = dev;
+	handle->handler = handler;
+	handle->name = "nanosic-hall";
+
+	ret = input_register_handle(handle);
+	if (ret) {
+		kfree(handle);
+		return ret;
+	}
+
+	ret = input_open_device(handle);
+	if (ret) {
+		input_unregister_handle(handle);
+		kfree(handle);
+		return ret;
+	}
+
+	if (test_bit(SW_LID, dev->swbit))
+		atomic_set(&g_hall_n_level, test_bit(SW_LID, dev->sw) ? 0 : 1);
+	if (test_bit(SW_TABLET_MODE, dev->swbit))
+		atomic_set(&g_hall_s_level,
+			   test_bit(SW_TABLET_MODE, dev->sw) ? 0 : 1);
+
+	return 0;
+}
+
+static void nanosic_hall_disconnect(struct input_handle *handle)
+{
+	input_close_device(handle);
+	input_unregister_handle(handle);
+	kfree(handle);
+}
+
+static const struct input_device_id nanosic_hall_ids[] = {
+	{
+		.flags = INPUT_DEVICE_ID_MATCH_EVBIT | INPUT_DEVICE_ID_MATCH_SWBIT,
+		.evbit = { BIT_MASK(EV_SW) },
+		.swbit = { [BIT_WORD(SW_LID)] = BIT_MASK(SW_LID) },
+	},
+	{
+		.flags = INPUT_DEVICE_ID_MATCH_EVBIT | INPUT_DEVICE_ID_MATCH_SWBIT,
+		.evbit = { BIT_MASK(EV_SW) },
+		.swbit = { [BIT_WORD(SW_TABLET_MODE)] = BIT_MASK(SW_TABLET_MODE) },
+	},
+	{ }
+};
+
+static struct input_handler nanosic_hall_handler = {
+	.event		= nanosic_hall_event,
+	.connect	= nanosic_hall_connect,
+	.disconnect	= nanosic_hall_disconnect,
+	.name		= "nanosic-hall-listener",
+	.id_table	= nanosic_hall_ids,
+};
+
+static irqreturn_t Nanosic_wakeup_irq(int irq, void *dev_id)
+{
+	if (!g_panel_status && gI2c_client != NULL) {
+		pm_wakeup_event(gI2c_client->dev, 1000);
+
+		spin_lock(&gI2c_client->input_report_lock);
+		input_report_key(gI2c_client->input_dev, KEY_WAKEUP, 1);
+		input_sync(gI2c_client->input_dev);
+		input_report_key(gI2c_client->input_dev, KEY_WAKEUP, 0);
+		input_sync(gI2c_client->input_dev);
+		spin_unlock(&gI2c_client->input_report_lock);
+
+		dbgprint(ERROR_LEVEL, "Nanosic_wakeup_irq wakeup panel\n");
+	}
 
 	return IRQ_HANDLED;
 }
 
-/** ************************************************************************//**
- *  @func Nanosic_GPIO_register
- *
- *  @brief gpio申请及配置
- *
- ** */
-int
-Nanosic_GPIO_register(int vdd_pin,int reset_pin, int status_pin, int irq_pin,int sleep_pin)
+int Nanosic_GPIO_register(struct device *dev)
 {
-    int err;
+	int err;
 
-    if(vdd_pin < 0 || reset_pin < 0 || status_pin < 0 || irq_pin < 0 ){
-        dbgprint(ERROR_LEVEL,"invalid pin value\n");
-        return -EFAULT;
-    }
+	if (registered) {
+		dbgprint(ERROR_LEVEL, "GPIO already registered\n");
+		return 0;
+	}
 
-    gpio_reset_pin = reset_pin;
-    gpio_status_pin = status_pin;
-    gpio_vdd_pin = vdd_pin;
-    gpio_irq_pin = irq_pin;
-#ifdef SUPPORT_GPIO_SLEEP_FUNCTION
-	gpio_sleep_pin = sleep_pin;
-#endif
-    dbgprint(ERROR_LEVEL,"Nanosic_GPIO_register :gpio_reset_pin:%d,gpio_status_pin:%d,gpio_vdd_pin:%d,gpio_irq_pin:%d\n",gpio_reset_pin,gpio_status_pin,gpio_vdd_pin,gpio_irq_pin);
+	gpio_reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_LOW);
+	if (IS_ERR(gpio_reset))
+		return dev_err_probe(dev, PTR_ERR(gpio_reset),
+				     "failed to get reset gpio\n");
 
-    if(registered == true){
-        dbgprint(ERROR_LEVEL,"need register first\n");
-        return -EFAULT;
-    }
-    err = gpio_request(gpio_reset_pin,NULL);
-    if(err){
-        dbgprint(ERROR_LEVEL,"request reset gpio fail\n");
-        return -EFAULT;
-    }
-    err = gpio_request(gpio_status_pin,NULL);
-    if(err){
-        dbgprint(ERROR_LEVEL,"request status gpio fail\n");
-        goto _err1;
-    }
-    err = gpio_request(gpio_vdd_pin,NULL);
-    if(err){
-        dbgprint(ERROR_LEVEL,"request vdd gpio fail\n");
-        goto _err2;
-    }
+	gpio_sleep = devm_gpiod_get(dev, "sleep", GPIOD_OUT_LOW);
+	if (IS_ERR(gpio_sleep))
+		return dev_err_probe(dev, PTR_ERR(gpio_sleep),
+				     "failed to get sleep gpio\n");
 
-    err = gpio_export(gpio_reset_pin,true);
-    if(err)
-        dbgprint(ERROR_LEVEL,"export reset gpio fail\n");
-    err = gpio_export(gpio_status_pin,true);
-    if(err)
-        dbgprint(ERROR_LEVEL,"export status gpio fail\n");
-    err = gpio_export(gpio_vdd_pin,true);
-    if(err)
-        dbgprint(ERROR_LEVEL,"export vdd gpio fail\n");
+	gpio_status = devm_gpiod_get(dev, "status", GPIOD_IN);
+	if (IS_ERR(gpio_status))
+		return dev_err_probe(dev, PTR_ERR(gpio_status),
+				     "failed to get status gpio\n");
 
-#ifdef SUPPORT_GPIO_SLEEP_FUNCTION
-    err = gpio_request(gpio_sleep_pin,NULL);
-    if(err){
-        dbgprint(ERROR_LEVEL,"request sleep gpio fail\n");
-        goto _err3;
-    }
-#endif
+	gpio_irq = devm_gpiod_get(dev, "irq", GPIOD_IN);
+	if (IS_ERR(gpio_irq))
+		return dev_err_probe(dev, PTR_ERR(gpio_irq),
+				     "failed to get irq gpio\n");
 
-    if (gpio_is_valid(gpio_irq_pin)) {
-        //err = gpio_request_one(gpio_irq_pin, GPIOF_IN, "8030_io_irq");
-        err = gpio_request(gpio_irq_pin,NULL);
-        if (err) {
-            dbgprint(ERROR_LEVEL,"Failed to request gpio_irq_pin GPIO:%d\n",gpio_irq_pin);
-            goto _err4;
-        }
-        err = gpio_direction_input(gpio_irq_pin);
-        if(err){
-            dbgprint(ERROR_LEVEL,"set gpio to input&output fail\n");
-            goto _err4;
-        }
-    } else {
-        dbgprint(ERROR_LEVEL,"gpio_irq_pin is not valid\n");
-    }
+	gpio_vdd = devm_gpiod_get(dev, "vdd", GPIOD_OUT_HIGH);
+	if (IS_ERR(gpio_vdd))
+		return dev_err_probe(dev, PTR_ERR(gpio_vdd),
+				     "failed to get vdd gpio\n");
 
-    gpio_direction_output(gpio_reset_pin,0);			/*output 0 from reset pin*/
-    gpio_direction_output(gpio_sleep_pin,0);			/*output 0 from sleep pin*/
-    //gpio_direction_input(gpio_reset_pin);// for WN803X_DEBUG_V2.1 update 8030 fw
-    gpio_direction_input(gpio_status_pin);				/*input mode for status pin*/
-    gpio_direction_input(gpio_irq_pin);           /*input mode for irq pin*/
+	msleep(2);
 
-    gpio_direction_output(gpio_vdd_pin,1);              /*output 1 from vdd pin*/
+	gpiod_set_value_cansleep(gpio_reset, 1);
+	gpiod_set_value_cansleep(gpio_sleep, 1);
 
-    msleep(2);
+	g_wakeup_irqno = gpiod_to_irq(gpio_status);
+	if (g_wakeup_irqno > 0) {
+		err = request_threaded_irq(g_wakeup_irqno, NULL,
+					   Nanosic_wakeup_irq,
+					   IRQF_TRIGGER_RISING | IRQF_ONESHOT,
+					   "8030_io_wakeup", &gpio_status);
+		if (err < 0) {
+			dbgprint(ERROR_LEVEL,
+				 "Could not register 8030_io_wakeup irq=%d ret=%d\n",
+				 g_wakeup_irqno, err);
+			g_wakeup_irqno = -1;
+			return err;
+		}
+	}
 
-    gpio_set_value(gpio_reset_pin,1);             /*output 1 from reset pin*/
-    gpio_set_value(gpio_sleep_pin,1);             /*output 1 from reset pin*/
+	if (!input_register_handler(&nanosic_hall_handler))
+		hall_handler_registered = true;
 
-    if(gpio_is_valid(gpio_status_pin))
-    {
-        g_wakeup_irqno = gpio_to_irq(gpio_status_pin);
-        err = request_threaded_irq(g_wakeup_irqno, NULL, Nanosic_wakeup_irq, IRQF_TRIGGER_RISING | IRQF_ONESHOT, "8030_io_wakeup", (void*)&gpio_status_pin);
-        if (err < 0) {
-            dbgprint(ERROR_LEVEL,"Could not register for %s interrupt, irq = %d, ret = %d\n","8030_io_wakeup", g_wakeup_irqno, err);
-            goto _err5;
-        }
-    }
-
-    registered = true;
-    g_panel_status = false;
-
-    dbgprint(ERROR_LEVEL,"register gpio succeed\n");
-
-    return 0;
-
-_err5:
-    gpio_free(gpio_irq_pin);
-_err4:
-#ifdef SUPPORT_GPIO_SLEEP_FUNCTION
-    gpio_free(gpio_sleep_pin);
-#endif
-_err3:
-    gpio_free(gpio_vdd_pin);
-_err2:
-    gpio_free(gpio_status_pin);
-_err1:
-    gpio_free(gpio_reset_pin);
-
-    return -EFAULT;
+	registered = true;
+	g_panel_status = true;
+	dbgprint(ALERT_LEVEL, "register gpio succeed (wakeup_irq=%d)\n",
+		 g_wakeup_irqno);
+	return 0;
 }
 
-/** ************************************************************************//**
- *  @func Nanosic_Gpio_Recovery
- *
- *  @brief 操作gpio时序使803进入出厂恢复
- *
- ** */
-int
-Nanosic_GPIO_recovery(struct nano_i2c_client* client , char* data, int datalen)
+int Nanosic_GPIO_recovery(struct nano_i2c_client *client, char *data, int datalen)
 {
-    int err = -1;
-    char readbuf[I2C_DATA_LENGTH_READ]={0};
-    int read_retry = 30;
-    int write_retry = 30;
+	int err = -1;
+	char readbuf[I2C_DATA_LENGTH_READ] = { 0 };
+	int read_retry = 30;
+	int write_retry = 30;
 
-    if(IS_ERR_OR_NULL(data) || IS_ERR_OR_NULL(client) || (datalen < 0)){
-        dbgprint(ERROR_LEVEL,"fail recovery reason invalid argment\n");
-        return err;
-    }
+	if (IS_ERR_OR_NULL(data) || IS_ERR_OR_NULL(client) || datalen < 0) {
+		dbgprint(ERROR_LEVEL, "fail recovery reason invalid argument\n");
+		return err;
+	}
 
-    if(registered == false){
-        dbgprint(ERROR_LEVEL,"need register first\n");
-        return err;
-    }
+	if (!registered) {
+		dbgprint(ERROR_LEVEL, "need register first\n");
+		return err;
+	}
 
-    if(client->irqno < 0) {
-        dbgprint(INFO_LEVEL,"Nanosic_GPIO_recovery: Nanosic_timer_release\n");
-        Nanosic_timer_release();							/*定时器测试模式,中断不使用情况下使用*/
-    }else{
-        dbgprint(INFO_LEVEL,"Nanosic_GPIO_recovery: free_irq\n");
-        free_irq(client->irqno,client);				/*irq需要切换成input模式,这里先关闭中断,结束时再次注册*/
-    }
+	if (client->irqno < 0)
+		Nanosic_timer_release();
+	else
+		free_irq(client->irqno, client);
 
-    if(gpio_is_valid(gpio_status_pin))
-    {
-        free_irq(gpio_to_irq(gpio_status_pin),&gpio_status_pin);
-    }
+	if (g_wakeup_irqno > 0)
+		free_irq(g_wakeup_irqno, &gpio_status);
 
-    gpio_set_value(gpio_reset_pin,0);					/*output 0 from reset pin*/
+	gpiod_set_value_cansleep(gpio_reset, 0);
+	mdelay(2);
 
-    mdelay(2);
-    /*status/sleep/irq switch to output mode*/
-    gpio_direction_output(gpio_status_pin,0);	/*output 0 from status pin*/
-    gpio_direction_output(gpio_sleep_pin,0);	/*output 0 from sleep pin */
-    gpio_direction_output(gpio_irq_pin,0);		/*output 0 from irq pin */
+	gpiod_direction_output(gpio_status, 0);
+	gpiod_direction_output(gpio_sleep, 0);
+	gpiod_direction_output(gpio_irq, 0);
+	mdelay(2);
 
-    mdelay(2);
+	gpiod_set_value_cansleep(gpio_status, 1);
+	gpiod_set_value_cansleep(gpio_sleep, 1);
+	mdelay(2);
 
-    gpio_set_value(gpio_status_pin,1);				/*output 1 from status pin*/
-    gpio_set_value(gpio_sleep_pin,1);					/*output 1 from sleep pin*/
+	gpiod_set_value_cansleep(gpio_reset, 1);
+	dbgprint(DEBUG_LEVEL, "control 803 reset\n");
+	mdelay(350);
 
-    mdelay(2);							/*等待sleep/status输出电平稳定*/
+	while (read_retry > 0) {
+		err = Nanosic_i2c_read(client, readbuf, sizeof(readbuf));
+		if (err > 0) {
+			rawdata_show("boot recv", readbuf, sizeof(readbuf));
+			break;
+		}
+		mdelay(30);
+		read_retry--;
+	}
 
-    gpio_set_value(gpio_reset_pin,1);					/*output 1 from reset pin*/
-    dbgprint(DEBUG_LEVEL,"control 803 reset\n");
+	if (err > 0) {
+		mdelay(2);
+		while (write_retry > 0) {
+			err = Nanosic_i2c_write(client, data, datalen);
+			if (err > 0) {
+				dbgprint(DEBUG_LEVEL, "send recovery command succeed\n");
+				break;
+			}
+			mdelay(30);
+			write_retry--;
+		}
+	}
 
-    /*延时350ms,等待803进入boot模式*/
-    mdelay(350);
+	gpiod_direction_input(gpio_status);
+	gpiod_direction_input(gpio_irq);
+	gpiod_set_value_cansleep(gpio_sleep, 1);
 
-    while(read_retry > 0)
-    {   /*查询803是否进入boot模式,读3次*/
-        err = Nanosic_i2c_read(client,readbuf,sizeof(readbuf));
-        if(err > 0){
-            rawdata_show("boot recv",readbuf,sizeof(readbuf));
-            break;
-        }
-        mdelay(30);
-        read_retry--;
-        dbgprint(ERROR_LEVEL,"i2c read retry %d\n",read_retry);
-    }
+	if (client->irqno < 0) {
+		Nanosic_timer_register(client);
+	} else {
+		err = request_threaded_irq(client->irqno, NULL, Nanosic_i2c_irq,
+					   client->irqflags, "8030_io_irq", client);
+		if (err < 0)
+			dbgprint(ERROR_LEVEL, "re-register 8030_io_irq failed: %d\n", err);
+	}
 
-    if(err > 0)/*已经进入boot模式*/
-    {
-        mdelay(2);
-        while(write_retry > 0)
-        {
-            dbgprint(DEBUG_LEVEL,"send recovery command\n");
-            /*803 reset后有500ms的i2c通讯窗口期,需要在500ms之内发送恢复出厂command指令*/
-            err = Nanosic_i2c_write(client,data,datalen);
-            dbgprint(DEBUG_LEVEL,"i2c write ret=%d\n",err);
-            if(err > 0){
-                dbgprint(DEBUG_LEVEL,"send recovery command succeed\n");
-                break;
-            }
-            mdelay(30);
-            write_retry--;
-            dbgprint(DEBUG_LEVEL,"i2c write fail then retry %d\n",write_retry);
-        }
-    }
+	g_wakeup_irqno = gpiod_to_irq(gpio_status);
+	if (g_wakeup_irqno > 0) {
+		err = request_threaded_irq(g_wakeup_irqno, NULL, Nanosic_wakeup_irq,
+					   IRQF_TRIGGER_FALLING | IRQF_ONESHOT |
+					   IRQF_NO_SUSPEND,
+					   "8030_io_wakeup", &gpio_status);
+		if (err < 0)
+			dbgprint(ERROR_LEVEL, "re-register 8030_io_wakeup failed: %d\n", err);
+	}
 
-    gpio_direction_input(gpio_status_pin);		/*switch to input mode*/
-    gpio_direction_input(gpio_irq_pin);				/*switch to input mode*/
-    gpio_set_value(gpio_sleep_pin,1);					/*sleep继续保持高电平*/
-
-    //mdelay(10000);
-    if(client->irqno < 0) {
-        dbgprint(ERROR_LEVEL,"Nanosic_GPIO_recovery: Nanosic_timer_register\n");
-        Nanosic_timer_register(client);
-    }else{																		/*重新注册中断*/
-        err = request_threaded_irq(client->irqno, NULL, Nanosic_i2c_irq, client->irqflags, "8030_io_irq", client);
-        if (err < 0) {
-            dbgprint(ERROR_LEVEL,"Could not register for %s interrupt, irq = %d, ret = %d, irqflags = 0x%x\n","8030_io_irq", client->irqno, err,client->irqflags);
-        }
-    }
-
-    if(gpio_is_valid(gpio_status_pin))
-    {
-        g_wakeup_irqno = gpio_to_irq(gpio_status_pin);
-        err = request_threaded_irq(g_wakeup_irqno, NULL, Nanosic_wakeup_irq, IRQF_TRIGGER_FALLING | IRQF_ONESHOT | IRQF_NO_SUSPEND, "8030_io_wakeup", (void*)&gpio_status_pin);
-        if (err < 0) {
-            dbgprint(ERROR_LEVEL,"Could not register for %s interrupt, irq = %d, ret = %d\n","8030_io_wakeup", g_wakeup_irqno, err);
-        }
-    }
-
-    return 0;
+	return 0;
 }
 
-/** ************************************************************************//**
- *  @func Nanosic_GPIO_sleep
- *
- *  @brief switch to sleep mode , low level valid 低电平有效
- *  bool sleep : 0 -> 进入睡眠模式
- *               1 -> 退出睡眠模式
- ** */
-void
-Nanosic_GPIO_sleep(bool sleep)
+void Nanosic_GPIO_sleep(bool sleep)
 {
-    static int status = -1;
+	static int status = -1;
 
-    if(registered == false){
-        dbgprint(ERROR_LEVEL,"need register first\n");
-        return;
-    }
+	if (!registered || !gpio_sleep)
+		return;
 
-    if((status == 0 && sleep == false) ||
-    (status == 1 && sleep == true)) {
-        //dbgprint(DEBUG_LEVEL,"sleep pin has been set to %d\n", status);
-        return;
-    }
+	if ((status == 0 && !sleep) || (status == 1 && sleep))
+		return;
 
-    /*GPIO_SLEEP set*/
-    gpio_set_value(gpio_sleep_pin,sleep);
-    /*update sleep status*/
-    status = sleep ? 1 : 0;
-    dbgprint(INFO_LEVEL,"set gpio sleep pin %d\n",sleep);
+	gpiod_set_value_cansleep(gpio_sleep, sleep ? 1 : 0);
+	status = sleep ? 1 : 0;
+	dbgprint(INFO_LEVEL, "set gpio sleep pin %d\n", sleep);
 }
 
-int
-Nanosic_GPIO_irqget(void)
+int Nanosic_GPIO_irqno(void)
 {
-    return gpio_irq_pin;
+	if (!gpio_irq)
+		return -EINVAL;
+	return gpiod_to_irq(gpio_irq);
 }
 
-void
-Nanosic_GPIO_reset(void)
+int Nanosic_GPIO_irq_level(void)
 {
-    // output reset pin 0 for 100ms
-    gpio_set_value(gpio_reset_pin,0);
-    mdelay(100);
-    gpio_set_value(gpio_reset_pin,1);
-
-    // delay 500ms for iic ready
-    mdelay(500);
-    dbgprint(ALERT_LEVEL,"reset wn8030\n");
+	if (!gpio_irq)
+		return 1;
+	return gpiod_get_value_cansleep(gpio_irq);
 }
 
-/** ************************************************************************//**
- *  @func Nanosic_GPIO_test
- *
- *  @brief set gpio pin level
- *
- ** */
-void
-Nanosic_GPIO_set(int gpio_pin,bool gpio_level)
+void Nanosic_GPIO_reset(void)
 {
-    int gpio_pin_value;
-    gpio_pin_value = gpio_pin + 1100;
-    if(registered == false){
-        dbgprint(ERROR_LEVEL,"need register first\n");
-        return;
-    }
+	if (!gpio_reset)
+		return;
 
-    if(!gpio_is_valid(gpio_pin)){
-        dbgprint(ERROR_LEVEL,"invalid gpio pin %d\n",gpio_pin);
-        return;
-    }
-    gpio_set_value(gpio_pin_value,gpio_level);
-    dbgprint(DEBUG_LEVEL,"set gpio pin %d level %d\n",gpio_pin_value,gpio_level);
+	gpiod_set_value_cansleep(gpio_reset, 0);
+	mdelay(100);
+	gpiod_set_value_cansleep(gpio_reset, 1);
+	mdelay(500);
+	dbgprint(ALERT_LEVEL, "reset wn8030\n");
 }
 
-/** ************************************************************************//**
- *  @func Nanosic_Hall_notify
- *
- *  @brief Hall notify
- *
- ** */
-int
-Nanosic_Hall_notify(int hall_n_pin, int hall_s_pin)
+void Nanosic_GPIO_set(int gpio_pin, bool gpio_level)
 {
-    int err;
-    int hall_n_value = -1;
-    int hall_s_value = -1;
-    unsigned char hall_data[66] = {0x24,0x20,0x80,0x80,0xE1,0x01,0x00};
-
-    if(hall_n_pin < 0 || hall_s_pin < 0){
-        dbgprint(ERROR_LEVEL,"invalid pin value\n");
-        return -EFAULT;
-    }
-/*
-    err = gpio_export(hall_n_pin,true);
-    if(err)
-        dbgprint(ERROR_LEVEL,"export hall_n gpio fail\n");
-    err = gpio_export(hall_s_pin,true);
-    if(err)
-        dbgprint(ERROR_LEVEL,"export hall_s gpio fail\n");
-*/
-    hall_n_value = gpio_get_value(hall_n_pin);
-    hall_s_value = gpio_get_value(hall_s_pin);
-    dbgprint(INFO_LEVEL,"hall_n:%d hall_s:%d\n",hall_n_value,hall_s_value);
-
-    spin_lock(&gI2c_client->input_report_lock);
-
-
-    if(hall_n_value == 0 && hall_s_value == 1){
-        hall_data[6] = 0x01;
-    }
-    if(hall_n_value == 1 && hall_s_value == 0){
-        hall_data[6] = 0x10;
-    }
-    if(hall_n_value == 1 && hall_s_value == 1) {
-        hall_data[6] = 0x11;
-    }
-    //err = Nanosic_i2c_write(gI2c_client,hall_data,sizeof(hall_data));
-    err = Nanosic_chardev_client_write(hall_data,sizeof(hall_data));
-
-    dbgprint(INFO_LEVEL,"Hall notify, err:%d report 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x \n",
-        err,hall_data[0],hall_data[1],hall_data[2],hall_data[3],hall_data[4],hall_data[5],hall_data[6],hall_data[7],hall_data[8]);
-    spin_unlock(&gI2c_client->input_report_lock);
-
-    return err;
+	/* Debug sysfs hook disabled on gpiod-based platforms */
+	dbgprint(DEBUG_LEVEL, "ignore raw gpio_set(%d, %d)\n", gpio_pin, gpio_level);
 }
 
-/** ************************************************************************//**
- *  @func Nanosic_RequestGensor_notify
- *
- *  @brief request fw get gsensor
- *
- ** */
-int
-Nanosic_RequestGensor_notify(void)
+int Nanosic_Hall_notify(void)
 {
-    int err;
-    unsigned char requestgensor_data[66] = {0x32,0x00,0x4E,0x31,FIELD_HOST,FIELD_176X,0x52,0x00,0x89};
+	int err;
+	int hall_n_value = atomic_read(&g_hall_n_level);
+	int hall_s_value = atomic_read(&g_hall_s_level);
+	unsigned char hall_data[66] = { 0x24, 0x20, 0x80, 0x80, 0xE1, 0x01, 0x00 };
 
-    //spin_lock(&gI2c_client->input_report_lock);
+	if (!gI2c_client)
+		return -ENODEV;
 
-    err = Nanosic_i2c_write(gI2c_client,requestgensor_data,sizeof(requestgensor_data));
+	dbgprint(INFO_LEVEL, "hall_n:%d hall_s:%d\n", hall_n_value, hall_s_value);
 
-    dbgprint(INFO_LEVEL,"Nanosic_RequestGensor_notify, err:%d report 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x\n",
-        err,requestgensor_data[0],requestgensor_data[1],requestgensor_data[2],requestgensor_data[3],requestgensor_data[4],requestgensor_data[5],requestgensor_data[6],requestgensor_data[7],requestgensor_data[8],requestgensor_data[9],requestgensor_data[10]);
-    //spin_unlock(&gI2c_client->input_report_lock);
+	spin_lock(&gI2c_client->input_report_lock);
+	if (hall_n_value == 0 && hall_s_value == 1)
+		hall_data[6] = 0x01;
+	else if (hall_n_value == 1 && hall_s_value == 0)
+		hall_data[6] = 0x10;
+	else if (hall_n_value == 1 && hall_s_value == 1)
+		hall_data[6] = 0x11;
 
-    return err;
+	err = Nanosic_chardev_client_write(hall_data, sizeof(hall_data));
+	spin_unlock(&gI2c_client->input_report_lock);
+
+	return err;
 }
 
-
-/** ************************************************************************//**
- *  @func Nanosic_Gpio_Release
- *
- *  @brief gpio free
- *
- ** */
-void
-Nanosic_GPIO_release(void)
+int Nanosic_RequestGensor_notify(void)
 {
-    if(registered == true)
-    {
-#ifdef SUPPORT_GPIO_IRQ_FUNCTION
-        gpio_free(gpio_irq_pin);
-#endif
-#ifdef SUPPORT_GPIO_SLEEP_FUNCTION
-        gpio_free(gpio_sleep_pin);
-#endif
-        if(gpio_is_valid(gpio_status_pin)){
-            free_irq(gpio_to_irq(gpio_status_pin) , &gpio_status_pin);
-        }
-        gpio_free(gpio_status_pin);
-        gpio_free(gpio_reset_pin);
-        gpio_free(gpio_vdd_pin);
-        registered = false;
-    }
+	unsigned char requestgensor_data[66] = {
+		0x32, 0x00, 0x4E, 0x31, FIELD_HOST, FIELD_176X, 0x52, 0x00, 0x89
+	};
+
+	if (!gI2c_client)
+		return -ENODEV;
+
+	return Nanosic_i2c_write(gI2c_client, requestgensor_data,
+				 sizeof(requestgensor_data));
 }
 
+void Nanosic_GPIO_release(void)
+{
+	if (!registered)
+		return;
+
+	if (hall_handler_registered) {
+		input_unregister_handler(&nanosic_hall_handler);
+		hall_handler_registered = false;
+	}
+
+	if (g_wakeup_irqno > 0) {
+		free_irq(g_wakeup_irqno, &gpio_status);
+		g_wakeup_irqno = -1;
+	}
+
+	registered = false;
+}

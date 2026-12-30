@@ -1,4 +1,4 @@
-﻿/** ***************************************************************************
+/** ***************************************************************************
  * @file nano_i2c.c
  *
  * @brief nanosic i2c client
@@ -22,8 +22,6 @@
 #include <linux/module.h>
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
-#include <linux/gpio.h>
-//#include <linux/sys_config.h>
 
 #include "nano_macro.h"
 //static bool first = true;
@@ -160,19 +158,17 @@ Nanosic_i2c_write_boot(struct i2c_client* client, void *buf, size_t len)
 int
 Nanosic_i2c_read(struct nano_i2c_client* i2c_client ,void *buf, size_t len)
 {
-    struct i2c_adapter *adap;
     unsigned char addr[INT_ADDR_MAX_BYTES];
     struct i2c_msg msg[2];
     int ret;
 
-    if(IS_ERR_OR_NULL(i2c_client)){
+    if(IS_ERR_OR_NULL(i2c_client) || !i2c_client->adapter){
         dbgprint(ERROR_LEVEL,"i2c_client is NULL\n");
         return -1;
     }
 
     addr[0] = i2c_client->i2c_slave_addr;
 
-    adap = i2c_get_adapter(i2c_client->i2c_bus_id);
     /*
      * Send out the register address...
      */
@@ -190,7 +186,7 @@ Nanosic_i2c_read(struct nano_i2c_client* i2c_client ,void *buf, size_t len)
 
     mutex_lock(&i2c_client->read_mutex);
 
-    ret = i2c_transfer(adap, msg, 2);
+    ret = i2c_transfer(i2c_client->adapter, msg, 2);
     if (ret < 0){
         dbgprint(ERROR_LEVEL,"i2c_transfer read error\n");
         len = -1;
@@ -209,17 +205,15 @@ int
 Nanosic_i2c_write(struct nano_i2c_client* i2c_client, void *buf, size_t len)
 {
     struct i2c_msg msg;
-    struct i2c_adapter *adap;
     unsigned char tmp_buf[128]={0};
     int ret;
 
-    if(IS_ERR_OR_NULL(i2c_client)){
+    if(IS_ERR_OR_NULL(i2c_client) || !i2c_client->adapter){
         dbgprint(ERROR_LEVEL,"i2c_client is NULL\n");
         return -1;
     }
 
     Nanosic_PM_try_wakeup();
-    adap = i2c_get_adapter(i2c_client->i2c_bus_id);
 
     tmp_buf[0] = i2c_client->i2c_slave_addr;
     memcpy(tmp_buf + const_iaddr_bytes , buf, len);
@@ -231,7 +225,7 @@ Nanosic_i2c_write(struct nano_i2c_client* i2c_client, void *buf, size_t len)
 
     mutex_lock(&i2c_client->write_mutex);
 
-    ret = i2c_transfer(adap, &msg, 1);
+    ret = i2c_transfer(i2c_client->adapter, &msg, 1);
     if (ret < 0){
         dbgprint(ERROR_LEVEL,"i2c_transfer write error\n");
         len = -1;
@@ -448,24 +442,6 @@ Nanosic_i2c_read_version(struct i2c_client *client)
     return ret;
 }
 
-int
-Nanosic_i2c_detect(struct i2c_client *client, struct i2c_board_info *info)
-{
-    struct i2c_adapter *adapter = client->adapter;
-    int  ret = -1;
-
-    if (!i2c_check_functionality(adapter, I2C_FUNC_I2C)){
-        dbgprint(ALERT_LEVEL,"======return=====\n");
-        return -ENODEV;
-    }
-
-    dbgprint(ALERT_LEVEL,"%s: addr = %x\n", __func__, client->addr);
-
-    ret = Nanosic_i2c_read_version(client);
-
-    return ret;
-}
-
 /** ************************************************************************//**
  *  @func Nanosic_i2c_register
  *
@@ -473,7 +449,7 @@ Nanosic_i2c_detect(struct i2c_client *client, struct i2c_board_info *info)
  *
  ** */
 struct nano_i2c_client*
-Nanosic_i2c_register(int irqno,u32 irq_flags,int i2c_bus_id, int i2c_slave_addr)
+Nanosic_i2c_register(struct i2c_client *client, int irqno, u32 irq_flags)
 {
 #ifdef I2C_GPIO_IRQNO
     int ret;
@@ -484,8 +460,9 @@ Nanosic_i2c_register(int irqno,u32 irq_flags,int i2c_bus_id, int i2c_slave_addr)
         return NULL;
     }
 
-    if(i2c_bus_id < 0 || i2c_slave_addr < 0){
-        dbgprint(ERROR_LEVEL,"Invalid argments\n");
+    if(!client || !client->adapter){
+        dbgprint(ERROR_LEVEL,"Invalid arguments\n");
+        kfree(i2c_client);
         return NULL;
     }
 
@@ -493,9 +470,10 @@ Nanosic_i2c_register(int irqno,u32 irq_flags,int i2c_bus_id, int i2c_slave_addr)
 
     atomic_set(&i2c_client->i2c_read_count, 0);
     atomic_set(&i2c_client->i2c_error_count, 0);
-    i2c_client->i2c_bus_id     = i2c_bus_id;
-    i2c_client->i2c_slave_addr = i2c_slave_addr;
-    i2c_client->irqno = gpio_to_irq(irqno);
+    i2c_client->adapter        = client->adapter;
+    i2c_client->i2c_bus_id     = client->adapter->nr;
+    i2c_client->i2c_slave_addr = client->addr;
+    i2c_client->irqno = irqno;
     i2c_client->irqflags = irq_flags;
     i2c_client->func = Nanosic_i2c_read_handler;
     /*initialize wakeup_irq spinlock*/

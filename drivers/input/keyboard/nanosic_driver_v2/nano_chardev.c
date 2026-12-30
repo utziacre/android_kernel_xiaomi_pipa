@@ -1,4 +1,4 @@
-﻿/** ***************************************************************************
+/** ***************************************************************************
  * @file nano_cdev.c
  *
  * @brief Communicate with user space through character device driver
@@ -322,6 +322,7 @@ Nanosic_chardev_fops_read(
 )
 {
     Q_buffer_t* buf = NULL;
+    uint8_t kbuf[I2C_DATA_LENGTH_READ];
     int retval = 0;
     uint8_t read_pos;
     int length;
@@ -352,6 +353,7 @@ Nanosic_chardev_fops_read(
     if(client->exit == true){
         dbgprint(ALERT_LEVEL,"wake up by exit signal\n");
         retval = -ENODATA;
+        spin_unlock(&client_registry_lock);
         goto _out;
     }
 
@@ -361,26 +363,34 @@ Nanosic_chardev_fops_read(
 
     buf = &client->buffer[read_pos];
 
-    if(buf->datalen <= 0)
+    if(buf->datalen <= 0){
+        spin_unlock(&client_registry_lock);
         goto _out;
+    }
 
     dbgprint(DEBUG_LEVEL,"datalen %d , size %zu\n",buf->datalen , size);
 
     length = buf->datalen > size ? size : buf->datalen;
+    if (length > I2C_DATA_LENGTH_READ)
+        length = I2C_DATA_LENGTH_READ;
     dbgprint(DEBUG_LEVEL,"length %d\n",length);
 
-    if(copy_to_user(user,buf->data,length)){
+    memcpy(kbuf, buf->data, length);
+    spin_unlock(&client_registry_lock);
+
+    if(copy_to_user(user,kbuf,length)){
         /*Partial buffer consumption*/
         retval = -EFAULT;
         goto _out;
     }
 
+    spin_lock(&client_registry_lock);
     client->read_pos = read_pos;
+    spin_unlock(&client_registry_lock);
 
     retval = length;
 
 _out:
-    spin_unlock(&client_registry_lock);
     /*size_t 使用%zu进行打印*/
     dbgprint(INFO_LEVEL,"retval %d\n",retval);
 
@@ -433,7 +443,7 @@ Nanosic_chardev_fops_write(
 
     if((data[0]==0x32) && (data[1]==0x00) && (data[2]==0x4F) && (data[3]==0x20) && (data[4]==0x80) && (data[5]==0x80) && (data[6]==0xE1) && (data[7]==0x01) && (data[8]==0x00)){
         dbgprint(ERROR_LEVEL,"receive I2C hall read message !\n");
-        ret = Nanosic_Hall_notify(gpio_hall_n_pin, gpio_hall_s_pin);
+        ret = Nanosic_Hall_notify();
     } else if ((data[0]==0x32) && (data[2]==0x4F) && (data[3]==0x30) && (data[4]==0x80) && (data[5]==0x18) && (data[6]==0x1D)) {
         ret = Nanosic_GPIO_recovery(gI2c_client,data,copy);
     } else {
@@ -502,7 +512,7 @@ Nanosic_chardev_fops_ioctl(struct file *file, unsigned int cmd, unsigned long ar
  ** */
 static char *
 Nanosic_chardev_devnode(
-    struct device *dev,
+    const struct device *dev,
     umode_t *mode
 )
 {
@@ -524,7 +534,6 @@ Nanosic_chardev_devnode(
  ** */
 static const struct file_operations nanosic_cdev_fops = {
     .owner = THIS_MODULE,
-    .llseek  = no_llseek, /* We're a pipe, dude. */
     .open    = Nanosic_chardev_fops_open,
     .release = Nanosic_chardev_fops_release,
     .write   = Nanosic_chardev_fops_write,
@@ -604,9 +613,11 @@ Nanosic_chardev_register(void)
     }
 
     /* Step 1.2: Create the class */
-    if (NULL != (nanosic_cdev_class  = class_create(THIS_MODULE, DRV_TOKEN))){
-        nanosic_cdev_class->devnode   = Nanosic_chardev_devnode;
-    }
+    nanosic_cdev_class = class_create(DRV_TOKEN);
+    if (!IS_ERR(nanosic_cdev_class))
+        nanosic_cdev_class->devnode = Nanosic_chardev_devnode;
+    else
+        return -1;
 
     ret = Nanosic_chardev_claim();
     if(ret < 0)

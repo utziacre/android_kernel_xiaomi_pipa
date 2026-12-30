@@ -1,4 +1,4 @@
-﻿/** ***************************************************************************
+/** ***************************************************************************
  * @file nano_timer.c
  *
  * @brief nanosic timer file
@@ -26,7 +26,6 @@
 
 #define PM_TIMER_TIMEOUT 20000
 
-static int gpio_irq_pin = -1;
 static struct timer_list pm_timer;
 
 /** ************************************************************************//**
@@ -34,7 +33,7 @@ static struct timer_list pm_timer;
 *
 *  @brief use to control 803 go to sleep
 ** */
-void
+static void
 Nanosic_PM_sleep(void)
 {
     /*going to sleep*/
@@ -58,8 +57,7 @@ Nanosic_PM_try_wakeup(void)
     }
 
     /*get gpio_irq_pin's level , high level present 803 in running state*/
-    if(gpio_is_valid(gpio_irq_pin))
-        level = gpio_get_value(gpio_irq_pin);
+    level = Nanosic_GPIO_irq_level();
 
     mod_timer(&pm_timer, jiffies + msecs_to_jiffies(PM_TIMER_TIMEOUT));
     Nanosic_GPIO_sleep(true);
@@ -68,7 +66,7 @@ Nanosic_PM_try_wakeup(void)
         mdelay(25);
         while(retry--) {
             /*try three times*/
-            if(gpio_get_value(gpio_irq_pin)) {
+            if(Nanosic_GPIO_irq_level() > 0) {
                 break;
             }
             /*reset wn8030*/
@@ -87,7 +85,7 @@ Nanosic_PM_try_wakeup(void)
 * @brief Handler for timer expire
 *
 ** */
-void Nanosic_PM_expire(struct timer_list* timer)
+static void Nanosic_PM_expire(struct timer_list* timer)
 {
     dbgprint(INFO_LEVEL,"going to sleep\n");
     /*go to sleep*/
@@ -102,12 +100,7 @@ void Nanosic_PM_expire(struct timer_list* timer)
 ** */
 void Nanosic_PM_init(void)
 {
-#if LINUX_VERSION_CODE < KERNEL_VERSION(4,14,0)
-     setup_timer(&pm_timer, Nanosic_PM_expire, 0);
-#else
-     timer_setup(&pm_timer, Nanosic_PM_expire, 0);
-#endif
-    gpio_irq_pin = Nanosic_GPIO_irqget();
+    timer_setup(&pm_timer, Nanosic_PM_expire, 0);
     Nanosic_PM_try_wakeup();
 
     dbgprint(ALERT_LEVEL,"PM module initial\n");
@@ -121,8 +114,7 @@ void Nanosic_PM_init(void)
  ** */
 void Nanosic_PM_free(void)
 {
-    if(timer_pending(&pm_timer))
-        del_timer(&pm_timer);
+    timer_delete_sync(&pm_timer);
 
     dbgprint(ALERT_LEVEL,"PM module release\n");
 }

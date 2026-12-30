@@ -11,6 +11,7 @@
 #include <linux/interconnect.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/irq_work.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -19,6 +20,7 @@
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/units.h>
+#include <linux/workqueue.h>
 
 #define LUT_MAX_ENTRIES			40U
 #define LUT_SRC				GENMASK(31, 30)
@@ -57,6 +59,10 @@ struct qcom_cpufreq_data {
 	char irq_name[15];
 	bool cancel_throttle;
 	struct delayed_work throttle_work;
+	struct irq_work bw_irq_work;
+	struct work_struct bw_work;
+	unsigned long bw_target_freq;
+	unsigned long bw_applied_freq;
 	struct cpufreq_policy *policy;
 	struct clk_hw cpu_clk;
 
@@ -90,6 +96,32 @@ static int qcom_cpufreq_set_bw(struct cpufreq_policy *policy,
 	ret = dev_pm_opp_set_opp(dev, opp);
 	dev_pm_opp_put(opp);
 	return ret;
+}
+
+static void qcom_cpufreq_hw_bw_work(struct work_struct *work)
+{
+	struct qcom_cpufreq_data *data =
+		container_of(work, struct qcom_cpufreq_data, bw_work);
+	unsigned long freq;
+
+	while (true) {
+		freq = READ_ONCE(data->bw_target_freq);
+		if (!freq || freq == data->bw_applied_freq)
+			return;
+
+		if (qcom_cpufreq_set_bw(data->policy, freq))
+			return;
+
+		data->bw_applied_freq = freq;
+	}
+}
+
+static void qcom_cpufreq_hw_bw_irq_work(struct irq_work *irq_work)
+{
+	struct qcom_cpufreq_data *data =
+		container_of(irq_work, struct qcom_cpufreq_data, bw_irq_work);
+
+	queue_work(system_highpri_wq, &data->bw_work);
 }
 
 static int qcom_cpufreq_update_opp(struct device *cpu_dev,
@@ -126,8 +158,11 @@ static int qcom_cpufreq_hw_target_index(struct cpufreq_policy *policy,
 		for (i = 1; i < cpumask_weight(policy->related_cpus); i++)
 			writel_relaxed(index, data->base + soc_data->reg_perf_state + i * 4);
 
-	if (icc_scaling_enabled)
-		qcom_cpufreq_set_bw(policy, freq);
+	if (icc_scaling_enabled) {
+		WRITE_ONCE(data->bw_target_freq, freq);
+		if (!qcom_cpufreq_set_bw(policy, freq))
+			data->bw_applied_freq = freq;
+	}
 
 	return 0;
 }
@@ -190,15 +225,28 @@ static unsigned int qcom_cpufreq_hw_fast_switch(struct cpufreq_policy *policy,
 	const struct qcom_cpufreq_soc_data *soc_data = qcom_cpufreq.soc_data;
 	unsigned int index;
 	unsigned int i;
+	unsigned long freq;
 
-	index = policy->cached_resolved_idx;
+	if (likely(policy->cached_target_freq == target_freq))
+		index = policy->cached_resolved_idx;
+	else
+		index = cpufreq_frequency_table_target(policy, target_freq,
+						       policy->min, policy->max,
+						       CPUFREQ_RELATION_L);
+
 	writel_relaxed(index, data->base + soc_data->reg_perf_state);
 
 	if (data->per_core_dcvs)
 		for (i = 1; i < cpumask_weight(policy->related_cpus); i++)
 			writel_relaxed(index, data->base + soc_data->reg_perf_state + i * 4);
 
-	return policy->freq_table[index].frequency;
+	freq = policy->freq_table[index].frequency;
+	if (icc_scaling_enabled && READ_ONCE(data->bw_target_freq) != freq) {
+		WRITE_ONCE(data->bw_target_freq, freq);
+		irq_work_queue(&data->bw_irq_work);
+	}
+
+	return freq;
 }
 
 static int qcom_cpufreq_hw_read_lut(struct device *cpu_dev,
@@ -234,9 +282,9 @@ static int qcom_cpufreq_hw_read_lut(struct device *cpu_dev,
 		kfree(table);
 		return ret;
 	} else {
-		policy->fast_switch_possible = true;
 		icc_scaling_enabled = false;
 	}
+	policy->fast_switch_possible = true;
 
 	for (i = 0; i < soc_data->lut_max_entries; i++) {
 		data = readl_relaxed(drv_data->base + soc_data->reg_freq_lut +
@@ -506,6 +554,9 @@ static int qcom_cpufreq_hw_cpu_offline(struct cpufreq_policy *policy)
 {
 	struct qcom_cpufreq_data *data = policy->driver_data;
 
+	irq_work_sync(&data->bw_irq_work);
+	cancel_work_sync(&data->bw_work);
+
 	if (data->throttle_irq <= 0)
 		return 0;
 
@@ -573,6 +624,10 @@ static int qcom_cpufreq_hw_cpu_init(struct cpufreq_policy *policy)
 	policy->driver_data = data;
 	policy->dvfs_possible_from_any_cpu = true;
 	data->policy = policy;
+	data->bw_target_freq = 0;
+	data->bw_applied_freq = 0;
+	init_irq_work(&data->bw_irq_work, qcom_cpufreq_hw_bw_irq_work);
+	INIT_WORK(&data->bw_work, qcom_cpufreq_hw_bw_work);
 
 	ret = qcom_cpufreq_hw_read_lut(cpu_dev, policy);
 	if (ret) {
@@ -594,6 +649,8 @@ static void qcom_cpufreq_hw_cpu_exit(struct cpufreq_policy *policy)
 	struct device *cpu_dev = get_cpu_device(policy->cpu);
 	struct qcom_cpufreq_data *data = policy->driver_data;
 
+	irq_work_sync(&data->bw_irq_work);
+	cancel_work_sync(&data->bw_work);
 	dev_pm_opp_remove_all_dynamic(cpu_dev);
 	dev_pm_opp_of_cpumask_remove_table(policy->related_cpus);
 	qcom_cpufreq_hw_lmh_exit(data);

@@ -1537,8 +1537,8 @@ static int _kgsl_alloc_pages(struct kgsl_memdesc *memdesc,
 		memdesc->shmem_filp = shmem_filp;
 	}
 
-	/* Start with 1MB alignment to get the biggest page we can */
-	align = ilog2(SZ_1M);
+	/* Start with 2MB alignment to enable ARM64 LPAE L2 block mappings */
+	align = ilog2(SZ_2M);
 
 	page_size = kgsl_get_page_size(len, align);
 
@@ -1903,6 +1903,10 @@ static int kgsl_alloc_secure_pages(struct kgsl_device *device,
 	atomic_or(priv, &memdesc->priv);
 	memdesc->size = size;
 
+	if (!(flags & KGSL_MEMFLAGS_USE_CPU_MAP) && size >= SZ_2M &&
+	    kgsl_memdesc_get_align(memdesc) < ilog2(SZ_2M))
+		kgsl_memdesc_set_align(memdesc, ilog2(SZ_2M));
+
 	if (priv & KGSL_MEMDESC_SYSMEM) {
 		memdesc->ops = &kgsl_secure_system_ops;
 		count = kgsl_system_alloc_pages(memdesc, &pages);
@@ -1977,6 +1981,10 @@ static int kgsl_alloc_pages(struct kgsl_device *device,
 	kgsl_memdesc_init(device, memdesc, flags);
 	atomic_or(priv, &memdesc->priv);
 	memdesc->size = size;
+
+	if (!(flags & KGSL_MEMFLAGS_USE_CPU_MAP) && size >= SZ_2M &&
+	    kgsl_memdesc_get_align(memdesc) < ilog2(SZ_2M))
+		kgsl_memdesc_set_align(memdesc, ilog2(SZ_2M));
 
 	if (priv & KGSL_MEMDESC_SYSMEM) {
 		memdesc->ops = &kgsl_system_ops;

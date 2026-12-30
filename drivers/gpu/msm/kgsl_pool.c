@@ -642,7 +642,7 @@ static int kgsl_of_parse_mempool(struct kgsl_page_pool *pool,
 
 	order = get_order(size);
 
-	if (order > 8) {
+	if (order > 9) {
 		pr_err("kgsl: %pOF: pool order %d is too big\n", node, order);
 		return -EINVAL;
 	}

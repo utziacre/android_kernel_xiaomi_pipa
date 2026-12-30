@@ -973,6 +973,47 @@ static int register_l3_voter(struct kgsl_device *device)
 
 	memset(device->l3_freq, 0x0, sizeof(device->l3_freq));
 
+	if (device->pdev) {
+		struct icc_path *l3_path =
+			of_icc_get(&device->pdev->dev, "gpu_l3_path");
+
+		if (!IS_ERR_OR_NULL(l3_path)) {
+			struct device_node *node, *child;
+			unsigned int count = 0;
+
+			node = of_find_node_by_name(device->pdev->dev.of_node,
+						    "qcom,l3-pwrlevels");
+			if (node) {
+				for_each_child_of_node(node, child) {
+					u32 idx = 0, freq_hz = 0;
+
+					if (of_property_read_u32(child, "reg", &idx) ||
+					    of_property_read_u32(child, "qcom,l3-freq",
+								 &freq_hz))
+						continue;
+					if (idx >= ARRAY_SIZE(device->l3_freq))
+						continue;
+					/* epss_l3 buswidth is 32 bytes; icc peak_bw is in kBps */
+					device->l3_freq[idx] =
+						div_u64((u64)freq_hz * 32, 1000);
+					count = max(count, idx + 1);
+				}
+				of_node_put(node);
+			}
+
+			if (count < 2) {
+				device->l3_freq[0] = 0;
+				device->l3_freq[1] = 27648000; /* 864 MHz */
+				device->l3_freq[2] = 43008000; /* 1344 MHz */
+				count = 3;
+			}
+
+			device->l3_icc_path = l3_path;
+			WRITE_ONCE(device->num_l3_pwrlevels, count);
+			goto done;
+		}
+	}
+
 	ret = qcom_dcvs_register_voter(KGSL_L3_DEVICE, DCVS_L3, DCVS_SLOW_PATH);
 	if (ret) {
 		dev_err_once(&device->pdev->dev,
@@ -1637,8 +1678,10 @@ int adreno_device_probe(struct platform_device *pdev,
 
 	kgsl_pwrscale_init(device, pdev);
 
-	if (ADRENO_FEATURE(adreno_dev, ADRENO_L3_VOTE))
+	if (ADRENO_FEATURE(adreno_dev, ADRENO_L3_VOTE)) {
 		device->l3_vote = true;
+		register_l3_voter(device);
+	}
 
 #ifdef CONFIG_INPUT
 
@@ -1781,7 +1824,10 @@ static void adreno_unbind(struct device *dev)
 	kgsl_bus_close(device);
 	device->pdev = NULL;
 
-	if (device->num_l3_pwrlevels != 0)
+	if (device->l3_icc_path) {
+		icc_put(device->l3_icc_path);
+		device->l3_icc_path = NULL;
+	} else if (device->num_l3_pwrlevels != 0)
 		qcom_dcvs_unregister_voter(KGSL_L3_DEVICE, DCVS_L3,
 			DCVS_SLOW_PATH);
 

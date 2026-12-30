@@ -2554,10 +2554,14 @@ void kgsl_pwrctrl_clear_l3_vote(struct kgsl_device *device)
 	if (!device->num_l3_pwrlevels)
 		return;
 
-	freq.hw_type = DCVS_L3;
+	if (device->l3_icc_path) {
+		status = icc_set_bw(device->l3_icc_path, 0, 0);
+	} else {
+		freq.hw_type = DCVS_L3;
 
-	status = qcom_dcvs_update_votes(KGSL_L3_DEVICE, &freq, 1,
-			DCVS_SLOW_PATH);
+		status = qcom_dcvs_update_votes(KGSL_L3_DEVICE, &freq, 1,
+				DCVS_SLOW_PATH);
+	}
 	if (!status)
 		device->cur_l3_pwrlevel = 0;
 	else

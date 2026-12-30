@@ -11,6 +11,8 @@
 #include "adreno_a6xx_hfi.h"
 #include "kgsl_gmu_core.h"
 
+struct qmp;
+
 /**
  * struct a6xx_gmu_device - GMU device structure
  * @irq: GMU interrupt number
@@ -20,6 +22,7 @@
  * @hfi: HFI controller
  * @idle_level: Minimal GPU idle power level
  * @mailbox: Messages to AOP for ACD enable/disable go through this
+ * @qmp: AOSS QMP handle for sending ACD state to AOP
  * @log_wptr_retention: Store the log wptr offset on slumber
  */
 struct a6xx_gmu_device {
@@ -30,6 +33,7 @@ struct a6xx_gmu_device {
 	struct a6xx_hfi hfi;
 	unsigned int idle_level;
 	struct kgsl_mailbox mailbox;
+	struct qmp *qmp;
 	bool preallocations;
 	unsigned int log_wptr_retention;
 	/** @cm3_fault: whether gmu received a cm3 fault interrupt */

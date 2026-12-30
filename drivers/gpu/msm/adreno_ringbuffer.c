@@ -219,10 +219,15 @@ void adreno_drawobj_set_constraint(struct kgsl_device *device,
 			if (device->cur_l3_pwrlevel == new_l3)
 				return;
 
-			freq.ib = device->l3_freq[new_l3];
-			freq.hw_type = DCVS_L3;
-			ret = qcom_dcvs_update_votes(KGSL_L3_DEVICE, &freq, 1,
-				DCVS_SLOW_PATH);
+			if (device->l3_icc_path) {
+				ret = icc_set_bw(device->l3_icc_path, 0,
+						 device->l3_freq[new_l3]);
+			} else {
+				freq.ib = device->l3_freq[new_l3];
+				freq.hw_type = DCVS_L3;
+				ret = qcom_dcvs_update_votes(KGSL_L3_DEVICE,
+						&freq, 1, DCVS_SLOW_PATH);
+			}
 			if (!ret) {
 				trace_kgsl_constraint(device,
 					KGSL_CONSTRAINT_L3_PWRLEVEL, new_l3, 1, 0,

@@ -15,6 +15,7 @@
 #include <linux/slab.h>
 #include <linux/sysfs.h>
 #include <linux/mailbox/qmp.h>
+#include <linux/soc/qcom/qcom_aoss.h>
 #include <linux/vmalloc.h>
 #include <soc/qcom/cmd-db.h>
 
@@ -2233,6 +2234,15 @@ void a6xx_gmu_aop_send_acd_state(struct a6xx_gmu_device *gmu, bool flag)
 	u32 size;
 	int ret;
 
+	if (!IS_ERR_OR_NULL(gmu->qmp)) {
+		ret = qmp_send(gmu->qmp, "{class: gpu, res: acd, val: %d}",
+			       flag);
+		if (ret < 0)
+			dev_err(GMU_PDEV_DEV(device),
+				"AOP qmp send message failed: %d\n", ret);
+		return;
+	}
+
 	if (IS_ERR_OR_NULL(gmu->mailbox.channel))
 		return;
 
@@ -2539,8 +2549,16 @@ static int a6xx_gmu_aop_mailbox_init(struct adreno_device *adreno_dev,
 		struct a6xx_gmu_device *gmu)
 {
 	struct kgsl_mailbox *mailbox = &gmu->mailbox;
+	struct device *gmu_dev = GMU_PDEV_DEV(KGSL_DEVICE(adreno_dev));
 
-	mailbox->client.dev = GMU_PDEV_DEV(KGSL_DEVICE(adreno_dev));
+	gmu->qmp = qmp_get(gmu_dev);
+	if (!IS_ERR(gmu->qmp)) {
+		adreno_dev->acd_enabled = true;
+		return 0;
+	}
+	gmu->qmp = NULL;
+
+	mailbox->client.dev = gmu_dev;
 	mailbox->client.tx_block = true;
 	mailbox->client.tx_tout = 1000;
 	mailbox->client.knows_txdone = false;
@@ -2613,6 +2631,11 @@ void a6xx_gmu_remove(struct kgsl_device *device)
 {
 	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
 	struct a6xx_gmu_device *gmu = to_a6xx_gmu(adreno_dev);
+
+	if (!IS_ERR_OR_NULL(gmu->qmp)) {
+		qmp_put(gmu->qmp);
+		gmu->qmp = NULL;
+	}
 
 	if (!IS_ERR_OR_NULL(gmu->mailbox.channel))
 		mbox_free_channel(gmu->mailbox.channel);

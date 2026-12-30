@@ -79,30 +79,41 @@ static int ktz8866_backlight_update_status(struct backlight_device *backlight_de
 {
 	struct ktz8866 *ktz = bl_get_data(backlight_dev);
 	unsigned int brightness = backlight_get_brightness(backlight_dev);
+	int ret;
 
 	/* Match pipa's 4.19 HBM-enabled logical range and chip-code mapping. */
 	if (ktz->pipa) {
 		unsigned int index;
 
 		brightness = min(brightness, 4095U);
-		if (brightness <= 2047)
-			index = brightness * 1700 / 2047;
+		if (brightness == 0)
+			index = 0;
+		else if (brightness <= 2047)
+			index = max(1U, brightness * 1700 / 2047);
 		else
 			index = (brightness - 2048) * (2047 - 1700) / 2047 + 1700;
 		brightness = pipa_bl_level_remap[index];
 	}
 
 	if (!ktz->led_on && brightness > 0) {
-		ktz8866_update_bits(ktz, BL_EN, BL_EN_BIT, BL_EN_BIT);
+		ret = ktz8866_update_bits(ktz, BL_EN, BL_EN_BIT, BL_EN_BIT);
+		if (ret)
+			return ret;
 		ktz->led_on = true;
 	} else if (brightness == 0) {
-		ktz8866_update_bits(ktz, BL_EN, BL_EN_BIT, 0);
+		ret = ktz8866_update_bits(ktz, BL_EN, BL_EN_BIT, 0);
+		if (ret)
+			return ret;
 		ktz->led_on = false;
 	}
 
 	/* Set brightness */
-	ktz8866_write(ktz, BL_BRT_LSB, brightness & 0x7);
-	ktz8866_write(ktz, BL_BRT_MSB, (brightness >> 3) & 0xFF);
+	ret = ktz8866_write(ktz, BL_BRT_LSB, brightness & 0x7);
+	if (ret)
+		return ret;
+	ret = ktz8866_write(ktz, BL_BRT_MSB, (brightness >> 3) & 0xFF);
+	if (ret)
+		return ret;
 
 	return 0;
 }
@@ -160,11 +171,11 @@ static int ktz8866_probe(struct i2c_client *client)
 	if (IS_ERR(ktz->regmap))
 		return dev_err_probe(&client->dev, PTR_ERR(ktz->regmap), "failed to init regmap\n");
 
-	ret = devm_regulator_get_enable(&client->dev, "vddpos");
-	if (ret)
+	ret = devm_regulator_get_enable_optional(&client->dev, "vddpos");
+	if (ret && ret != -ENODEV)
 		return dev_err_probe(&client->dev, ret, "get regulator vddpos failed\n");
-	ret = devm_regulator_get_enable(&client->dev, "vddneg");
-	if (ret)
+	ret = devm_regulator_get_enable_optional(&client->dev, "vddneg");
+	if (ret && ret != -ENODEV)
 		return dev_err_probe(&client->dev, ret, "get regulator vddneg failed\n");
 
 	ktz->enable_gpio = devm_gpiod_get_optional(&client->dev, "enable", GPIOD_OUT_HIGH);

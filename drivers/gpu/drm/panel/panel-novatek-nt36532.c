@@ -730,10 +730,14 @@ static int nt36532_unprepare(struct drm_panel *panel)
 	mipi_dsi_dual_dcs_write_seq_multi(&dsi_ctx, dsi0, dsi1, MIPI_DCS_ENTER_SLEEP_MODE);
 	mipi_dsi_msleep(&dsi_ctx, 120);
 
+	if (dsi_ctx.accum_err < 0)
+		dev_warn(panel->dev, "failed to send sleep-in sequence: %d\n",
+			 dsi_ctx.accum_err);
+
 	nt36532_set_lpm(ctx, false);
 	nt36532_power_off(ctx);
 
-	return dsi_ctx.accum_err;
+	return 0;
 }
 
 static int nt36532_get_modes(struct drm_panel *panel,

@@ -209,7 +209,7 @@ static int dsi_mgr_bridge_get_id(struct drm_bridge *bridge)
 	return dsi_bridge->id;
 }
 
-static unsigned int pipa_pending_scan_rate;
+static atomic_t pipa_pending_scan_rate = ATOMIC_INIT(0);
 
 static int dsi_mgr_pipa_send_cmds(const u8 (*commands)[2], unsigned int count)
 {
@@ -249,26 +249,24 @@ static int dsi_mgr_pipa_scan_sync(unsigned int rate)
 
 void msm_dsi_manager_post_refresh_kickoff(void)
 {
-	if (pipa_pending_scan_rate) {
-		unsigned int rate = pipa_pending_scan_rate;
+	unsigned int rate = atomic_xchg(&pipa_pending_scan_rate, 0);
 
-		if (!dsi_mgr_pipa_scan_sync(rate))
-			pipa_pending_scan_rate = 0;
-	}
+	if (rate && dsi_mgr_pipa_scan_sync(rate))
+		atomic_cmpxchg(&pipa_pending_scan_rate, 0, rate);
 }
 
 void msm_dsi_manager_finish_refresh(void)
 {
 	struct msm_dsi *master = dsi_mgr_get_dsi(DSI_CLOCK_MASTER);
 	struct msm_dsi *slave = dsi_mgr_get_dsi(DSI_CLOCK_SLAVE);
+	unsigned int rate;
 
 	if (!IS_BONDED_DSI() || !master || !slave)
 		return;
 	msm_dsi_host_finish_refresh(master->host, slave->host);
-	if (pipa_pending_scan_rate) {
-		dsi_mgr_pipa_scan_sync(pipa_pending_scan_rate);
-		pipa_pending_scan_rate = 0;
-	}
+	rate = atomic_xchg(&pipa_pending_scan_rate, 0);
+	if (rate)
+		dsi_mgr_pipa_scan_sync(rate);
 }
 
 int msm_dsi_manager_refresh_lock(void)
@@ -288,7 +286,7 @@ void msm_dsi_manager_refresh_arm_locked(const struct drm_display_mode *mode)
 
 	msm_dsi_host_refresh_timing_pair_arm_locked(master->host, slave->host,
 						    mode);
-	pipa_pending_scan_rate = drm_mode_vrefresh(mode);
+	atomic_set(&pipa_pending_scan_rate, drm_mode_vrefresh(mode));
 }
 
 void msm_dsi_manager_refresh_unlock(void)

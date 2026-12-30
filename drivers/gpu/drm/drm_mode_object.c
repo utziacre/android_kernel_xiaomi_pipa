@@ -444,6 +444,7 @@ int drm_mode_object_get_properties(struct drm_mode_object *obj, bool atomic,
 		/* QTI's downstream display composer tries to fetch absent panel blobs. */
 		if (IS_ENABLED(CONFIG_DRM_MSM_DISPLAY_ONLY) &&
 		    obj->type == DRM_MODE_OBJECT_CONNECTOR &&
+		    obj_to_connector(obj)->connector_type == DRM_MODE_CONNECTOR_DSI &&
 		    !strcmp(current->comm, "vendor.qti.hard") &&
 		    (prop->flags & DRM_MODE_PROP_BLOB) &&
 		    (!strcmp(prop->name, "EDID") || !strcmp(prop->name, "TILE")) &&

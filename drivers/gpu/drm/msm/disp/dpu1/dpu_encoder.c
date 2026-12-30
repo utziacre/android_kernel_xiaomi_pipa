@@ -1285,17 +1285,37 @@ bool dpu_encoder_can_refresh(struct drm_encoder *encoder,
 	struct msm_drm_private *priv = encoder->dev->dev_private;
 	struct dpu_kms *kms = to_dpu_kms(priv->kms);
 	struct dpu_global_state *global = dpu_kms_get_existing_global_state(kms);
+	struct drm_crtc_state *old_crtc_state, *new_crtc_state;
+	struct dpu_crtc_state *old_cstate, *new_cstate;
 	struct dpu_hw_blk *pp[MAX_CHANNELS_PER_ENC];
 	struct dpu_hw_blk *ctl[MAX_CHANNELS_PER_ENC];
-	int npp, nctl, i;
+	struct dpu_hw_blk *dsc[MAX_CHANNELS_PER_ENC];
+	int npp, nctl, ndsc, i;
 
 	if (IS_ERR_OR_NULL(global) || !encoder->crtc || enc->disp_info.intf_type != INTF_DSI ||
 	    enc->num_phys_encs != 2)
 		return false;
+
+	old_crtc_state = drm_atomic_get_old_crtc_state(state, encoder->crtc);
+	new_crtc_state = drm_atomic_get_new_crtc_state(state, encoder->crtc);
+	if (!old_crtc_state || !new_crtc_state)
+		return false;
+	old_cstate = to_dpu_crtc_state(old_crtc_state);
+	new_cstate = to_dpu_crtc_state(new_crtc_state);
+	if (old_cstate->num_mixers != new_cstate->num_mixers)
+		return false;
+	for (i = 0; i < old_cstate->num_mixers; i++) {
+		if (old_cstate->mixers[i].hw_lm != new_cstate->mixers[i].hw_lm ||
+		    old_cstate->mixers[i].hw_dspp != new_cstate->mixers[i].hw_dspp)
+			return false;
+	}
+
 	npp = dpu_rm_get_assigned_resources(&kms->rm, global, encoder->crtc,
 		DPU_HW_BLK_PINGPONG, pp, ARRAY_SIZE(pp));
 	nctl = dpu_rm_get_assigned_resources(&kms->rm, global, encoder->crtc,
 		DPU_HW_BLK_CTL, ctl, ARRAY_SIZE(ctl));
+	ndsc = dpu_rm_get_assigned_resources(&kms->rm, global, encoder->crtc,
+		DPU_HW_BLK_DSC, dsc, ARRAY_SIZE(dsc));
 	if (npp != enc->num_phys_encs || !nctl)
 		return false;
 	for (i = 0; i < enc->num_phys_encs; i++) {
@@ -1306,6 +1326,12 @@ bool dpu_encoder_can_refresh(struct drm_encoder *encoder,
 		    phys->enable_state != DPU_ENC_ENABLED ||
 		    phys->hw_pp != to_dpu_hw_pingpong(pp[i]) ||
 		    phys->hw_ctl != to_dpu_hw_ctl(ctl[ci]))
+			return false;
+	}
+	for (i = 0; i < MAX_CHANNELS_PER_ENC; i++) {
+		struct dpu_hw_dsc *expected_dsc = (i < ndsc) ? to_dpu_hw_dsc(dsc[i]) : NULL;
+
+		if (enc->hw_dsc[i] != expected_dsc)
 			return false;
 	}
 	return true;
@@ -1321,8 +1347,7 @@ int dpu_encoder_pipa_wait_active(struct drm_encoder *encoder,
 
 	if (!phys || !phys->ops.get_line_count)
 		return -EOPNOTSUPP;
-	first = old_mode->vtotal - old_mode->vsync_start +
-		old_mode->vsync_end - old_mode->vsync_start;
+	first = old_mode->vtotal - old_mode->vsync_start;
 	/*
 	 * Enter within the first ~17% of active scan so DSI_TIMING_FLUSH,
 	 * INTF timing registers, and CTL_FLUSH always complete with >5 ms
@@ -1919,16 +1944,25 @@ static void _dpu_encoder_kickoff_pipa_refresh(struct dpu_encoder_virt *dpu_enc)
 	unsigned long lock_flags;
 	bool dsi_locked = false;
 	unsigned int i;
+	int ret;
 
 	dpu_enc->pipa_refresh_pending = false;
 
-	dpu_encoder_pipa_wait_active(&dpu_enc->base,
-				     &dpu_enc->pipa_refresh_old_mode);
+	ret = dpu_encoder_pipa_wait_active(&dpu_enc->base,
+					   &dpu_enc->pipa_refresh_old_mode);
+	if (ret)
+		DPU_ERROR_ENC(dpu_enc, "pipa DFPS wait_active failed: %d\n", ret);
 
 #if IS_ENABLED(CONFIG_DRM_MSM_DSI)
 	if (!WARN_ON(msm_dsi_manager_refresh_lock()))
 		dsi_locked = true;
 #endif
+
+	if (!dsi_locked) {
+		DPU_ERROR_ENC(dpu_enc, "pipa DFPS DSI refresh lock failed, skipping timing switch\n");
+		_dpu_encoder_kickoff_phys(dpu_enc);
+		return;
+	}
 
 	/*
 	 * Arm DSI timing DB/flush, DPU INTF timing registers, and CTL_FLUSH in
@@ -1937,8 +1971,7 @@ static void _dpu_encoder_kickoff_pipa_refresh(struct dpu_encoder_virt *dpu_enc)
 	 */
 	spin_lock_irqsave(&dpu_enc->enc_spinlock, lock_flags);
 #if IS_ENABLED(CONFIG_DRM_MSM_DSI)
-	if (dsi_locked)
-		msm_dsi_manager_refresh_arm_locked(&dpu_enc->pipa_refresh_new_mode);
+	msm_dsi_manager_refresh_arm_locked(&dpu_enc->pipa_refresh_new_mode);
 #endif
 	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
 		struct dpu_encoder_phys *phys = dpu_enc->phys_encs[i];
@@ -1951,8 +1984,7 @@ static void _dpu_encoder_kickoff_pipa_refresh(struct dpu_encoder_virt *dpu_enc)
 	spin_unlock_irqrestore(&dpu_enc->enc_spinlock, lock_flags);
 
 #if IS_ENABLED(CONFIG_DRM_MSM_DSI)
-	if (dsi_locked)
-		msm_dsi_manager_refresh_unlock();
+	msm_dsi_manager_refresh_unlock();
 #endif
 }
 

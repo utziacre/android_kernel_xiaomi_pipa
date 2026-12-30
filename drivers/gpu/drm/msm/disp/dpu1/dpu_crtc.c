@@ -1137,7 +1137,13 @@ void dpu_crtc_commit_kickoff(struct drm_crtc *crtc)
 
 	reinit_completion(&dpu_crtc->frame_done_comp);
 #if IS_ENABLED(CONFIG_DRM_MSM_DSI)
-	msm_dsi_manager_post_refresh_kickoff();
+	drm_for_each_encoder_mask(encoder, crtc->dev,
+				  crtc->state->encoder_mask) {
+		if (encoder->encoder_type == DRM_MODE_ENCODER_DSI) {
+			msm_dsi_manager_post_refresh_kickoff();
+			break;
+		}
+	}
 #endif
 
 end:

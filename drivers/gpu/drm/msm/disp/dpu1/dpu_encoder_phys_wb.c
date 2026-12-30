@@ -630,10 +630,12 @@ static bool dpu_encoder_phys_wb_is_valid_for_commit(struct dpu_encoder_phys *phy
 {
 	struct dpu_encoder_phys_wb *wb_enc = to_dpu_encoder_phys_wb(phys_enc);
 
-	if (wb_enc->wb_job)
-		return true;
-	else
+	if (!wb_enc->wb_conn || !wb_enc->wb_job ||
+	    !wb_enc->wb_conn->base.state ||
+	    !wb_enc->wb_conn->base.state->writeback_job)
 		return false;
+
+	return true;
 }
 
 /**

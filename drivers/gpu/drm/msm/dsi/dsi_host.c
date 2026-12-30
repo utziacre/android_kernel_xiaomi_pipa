@@ -2289,7 +2289,7 @@ int msm_dsi_host_pipa_scan_batch(struct mipi_dsi_host *host,
 	}
 
 	mutex_lock(&msm_host->cmd_mutex);
-	mutex_lock(&other->cmd_mutex);
+	mutex_lock_nested(&other->cmd_mutex, SINGLE_DEPTH_NESTING);
 	if (!msm_host->power_on || !msm_host->enabled ||
 	    !other->power_on || !other->enabled) {
 		ret = -ENODEV;
@@ -2731,17 +2731,19 @@ void msm_dsi_host_finish_refresh(struct mipi_dsi_host *host,
 	unsigned long flags;
 
 	mutex_lock(&h->cmd_mutex);
-	mutex_lock(&p->cmd_mutex);
-	/* Keep the settling delay once, never between bonded hosts. */
-	usleep_range(2000, 2010);
-	local_irq_save(flags);
-	dsi_write(h, 0x1e8 - h->cfg_hnd->cfg->io_offset, 0);
-	dsi_write(p, 0x1e8 - p->cfg_hnd->cfg->io_offset, 0);
-	wmb();
-	/* Drain posted writes on both controllers before unlocking. */
-	dsi_read(h, 0x1e8 - h->cfg_hnd->cfg->io_offset);
-	dsi_read(p, 0x1e8 - p->cfg_hnd->cfg->io_offset);
-	local_irq_restore(flags);
+	mutex_lock_nested(&p->cmd_mutex, SINGLE_DEPTH_NESTING);
+	if (h->power_on && p->power_on) {
+		/* Keep the settling delay once, never between bonded hosts. */
+		usleep_range(2000, 2010);
+		local_irq_save(flags);
+		dsi_write(h, 0x1e8 - h->cfg_hnd->cfg->io_offset, 0);
+		dsi_write(p, 0x1e8 - p->cfg_hnd->cfg->io_offset, 0);
+		wmb();
+		/* Drain posted writes on both controllers before unlocking. */
+		dsi_read(h, 0x1e8 - h->cfg_hnd->cfg->io_offset);
+		dsi_read(p, 0x1e8 - p->cfg_hnd->cfg->io_offset);
+		local_irq_restore(flags);
+	}
 	mutex_unlock(&p->cmd_mutex);
 	mutex_unlock(&h->cmd_mutex);
 }
@@ -2757,7 +2759,7 @@ int msm_dsi_host_refresh_timing_pair_lock(struct mipi_dsi_host *host,
 	if (host == peer || !of_machine_is_compatible("xiaomi,pipa"))
 		return -EINVAL;
 	mutex_lock(&hosts[0]->cmd_mutex);
-	mutex_lock(&hosts[1]->cmd_mutex);
+	mutex_lock_nested(&hosts[1]->cmd_mutex, SINGLE_DEPTH_NESTING);
 	for (i = 0; i < 2; i++) {
 		struct msm_dsi_host *h = hosts[i];
 

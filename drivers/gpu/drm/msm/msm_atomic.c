@@ -200,6 +200,14 @@ int msm_atomic_check(struct drm_device *dev, struct drm_atomic_commit *state)
 			new_crtc_state->mode_changed = true;
 			state->allow_modeset = true;
 		}
+		if (new_crtc_state->mode_changed && old_crtc_state->active &&
+		    new_crtc_state->active &&
+		    drm_mode_vrefresh(&old_crtc_state->mode) !=
+		    drm_mode_vrefresh(&new_crtc_state->mode)) {
+			ret = drm_atomic_add_affected_planes(state, crtc);
+			if (ret)
+				return ret;
+		}
 	}
 
 	if (kms && kms->funcs && kms->funcs->check_mode_changed)
@@ -254,8 +262,6 @@ void msm_atomic_commit_tail(struct drm_atomic_commit *state)
 	drm_atomic_helper_commit_planes(dev, state, 0);
 	if (!refresh_only)
 		drm_atomic_helper_commit_modeset_enables(dev, state);
-	else
-		drm_atomic_helper_calc_timestamping_constants(state);
 
 	if (async) {
 		struct msm_pending_timer *timer =
@@ -320,6 +326,9 @@ fallback:
 	trace_msm_atomic_wait_flush_start(crtc_mask);
 	kms->funcs->wait_flush(kms, crtc_mask);
 	trace_msm_atomic_wait_flush_finish(crtc_mask);
+
+	if (refresh_only)
+		drm_atomic_helper_calc_timestamping_constants(state);
 
 	vblank_put(kms, crtc_mask);
 

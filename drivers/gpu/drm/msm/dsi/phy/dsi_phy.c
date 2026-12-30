@@ -689,11 +689,13 @@ static int dsi_phy_driver_probe(struct platform_device *pdev)
 		return ret;
 
 	/*
-	 * Use explicit clk_prepare_enable/clk_disable_unprepare in runtime PM
-	 * instead of pm_clk_add(), which keeps iface prepared permanently and
-	 * pins dispcc/mmcx active during s2idle.
+	 * Keep iface clk prepared outside system sleep so runtime PM only
+	 * calls clk_enable/clk_disable and never acquires CCF prepare_lock
+	 * (which would AB-BA deadlock against CCF's clk_pm_runtime_get()).
+	 * System sleep PM unprepares iface during s2idle so dispcc/mmcx can
+	 * collapse.
 	 */
-	phy->ahb_clk = devm_clk_get(dev, "iface");
+	phy->ahb_clk = devm_clk_get_prepared(dev, "iface");
 	if (IS_ERR(phy->ahb_clk))
 		return dev_err_probe(dev, PTR_ERR(phy->ahb_clk),
 				     "Unable to get iface clk\n");
@@ -718,7 +720,7 @@ static int dsi_phy_runtime_suspend(struct device *dev)
 {
 	struct msm_dsi_phy *phy = dev_get_drvdata(dev);
 
-	clk_disable_unprepare(phy->ahb_clk);
+	clk_disable(phy->ahb_clk);
 	return 0;
 }
 
@@ -726,10 +728,38 @@ static int dsi_phy_runtime_resume(struct device *dev)
 {
 	struct msm_dsi_phy *phy = dev_get_drvdata(dev);
 
-	return clk_prepare_enable(phy->ahb_clk);
+	return clk_enable(phy->ahb_clk);
+}
+
+static int dsi_phy_suspend(struct device *dev)
+{
+	struct msm_dsi_phy *phy = dev_get_drvdata(dev);
+
+	if (pm_runtime_suspended(dev) && !phy->ahb_unprepared) {
+		clk_unprepare(phy->ahb_clk);
+		phy->ahb_unprepared = true;
+	}
+
+	return 0;
+}
+
+static int dsi_phy_resume(struct device *dev)
+{
+	struct msm_dsi_phy *phy = dev_get_drvdata(dev);
+	int ret;
+
+	if (phy->ahb_unprepared) {
+		ret = clk_prepare(phy->ahb_clk);
+		if (ret)
+			return ret;
+		phy->ahb_unprepared = false;
+	}
+
+	return 0;
 }
 
 static const struct dev_pm_ops dsi_phy_pm_ops = {
+	SET_SYSTEM_SLEEP_PM_OPS(dsi_phy_suspend, dsi_phy_resume)
 	SET_RUNTIME_PM_OPS(dsi_phy_runtime_suspend, dsi_phy_runtime_resume, NULL)
 };
 

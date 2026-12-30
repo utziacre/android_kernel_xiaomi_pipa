@@ -3942,15 +3942,28 @@ static void clk_core_reparent_orphans_nolock(void)
 		struct clk_core *parent = __clk_init_parent(orphan);
 
 		/*
-		 * We need to use __clk_set_parent_before() and _after() to
-		 * properly migrate any prepare/enable count of the orphan
-		 * clock. This is important for CLK_IS_CRITICAL clocks, which
-		 * are enabled during init but might not have a parent yet.
+		 * Migrate any prepare/enable count of the orphan clock (e.g.
+		 * CLK_IS_CRITICAL clocks enabled during init before their
+		 * parent registered). No hardware mux switch occurs here, so
+		 * do not trigger CLK_OPS_PARENT_ENABLE on unconfigured parents
+		 * such as DSI PLLs.
 		 */
 		if (parent) {
+			unsigned long flags;
+			bool migrate = orphan->prepare_count &&
+				       !clk_core_prepare_enable(parent);
+
+			if (migrate)
+				clk_core_enable_lock(orphan);
+
 			/* update the clk tree topology */
-			__clk_set_parent_before(orphan, parent);
-			__clk_set_parent_after(orphan, parent, NULL);
+			flags = clk_enable_lock();
+			clk_reparent(orphan, parent);
+			clk_enable_unlock(flags);
+
+			if (migrate)
+				clk_core_disable_lock(orphan);
+
 			__clk_recalc_accuracies(orphan);
 			__clk_recalc_rates(orphan, true, 0);
 

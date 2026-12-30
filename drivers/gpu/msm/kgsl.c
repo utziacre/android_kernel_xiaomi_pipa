@@ -3396,10 +3396,8 @@ static int verify_secure_access(struct kgsl_device *device,
 	int i;
 
 	if (mem_buf_dma_buf_copy_vmperm(dmabuf, (int **)&vmid_list,
-		(int **)&perms_list, (int *)&nelems)) {
-		dev_info(device->dev, "Skipped access check\n");
+		(int **)&perms_list, (int *)&nelems))
 		return 0;
-	}
 
 	/* Check if secure buffer is accessible to CP_PIXEL */
 	for (i = 0; i < nelems; i++) {

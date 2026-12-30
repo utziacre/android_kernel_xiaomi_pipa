@@ -50,6 +50,8 @@
 #define AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST	0x000100f4
 #define AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST   0x000100f5
 #define AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST	0x000100f6
+#define ADSP_ENOSERVICE					0x00000016
+#define AFE_READY_RETRY_MS				5000
 
 /* I2S config specific */
 #define AFE_API_VERSION_I2S_CONFIG	0x1
@@ -1019,7 +1021,7 @@ static int q6afe_callback(struct apr_device *adev, const struct apr_resp_pkt *da
 	switch (hdr->opcode) {
 	case APR_BASIC_RSP_RESULT: {
 		res = data->payload;
-		if (res->status) {
+		if (res->status && res->status != ADSP_ENOSERVICE) {
 			dev_err(afe->dev, "cmd = 0x%x returned error = 0x%x\n",
 				res->opcode, res->status);
 		}
@@ -1038,6 +1040,13 @@ static int q6afe_callback(struct apr_device *adev, const struct apr_resp_pkt *da
 				wake_up(&afe->wait);
 			}
 			break;
+		case AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST:
+			afe->result.opcode = AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST;
+			afe->result.status = res->status;
+			wake_up(&afe->wait);
+			break;
+		case AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST:
+			break;
 		default:
 			dev_err(afe->dev, "Unknown cmd 0x%x\n",	res->opcode);
 			break;
@@ -1045,9 +1054,11 @@ static int q6afe_callback(struct apr_device *adev, const struct apr_resp_pkt *da
 	}
 		break;
 	case AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST:
+		if (data->payload_size < sizeof(*vote_res))
+			return 0;
 		vote_res = data->payload;
 		afe->result.opcode = hdr->opcode;
-		afe->result.status = 0;
+		afe->result.status = *vote_res ? ADSP_EOK : ADSP_EFAILED;
 		afe->vote_result = *vote_res;
 		wake_up(&afe->wait);
 		break;
@@ -1074,14 +1085,14 @@ int q6afe_get_port_id(int index)
 }
 EXPORT_SYMBOL_GPL(q6afe_get_port_id);
 
-static int afe_apr_send_pkt(struct q6afe *afe, struct apr_pkt *pkt,
-			    struct q6afe_port *port, uint32_t rsp_opcode)
+static int afe_apr_send_pkt_locked(struct q6afe *afe, struct apr_pkt *pkt,
+				   struct q6afe_port *port, uint32_t rsp_opcode)
 {
 	wait_queue_head_t *wait;
 	struct aprv2_ibasic_rsp_result_t *result;
+	unsigned long deadline = jiffies + msecs_to_jiffies(AFE_READY_RETRY_MS);
 	int ret;
 
-	mutex_lock(&afe->lock);
 	if (port) {
 		wait = &port->wait;
 		result = &port->result;
@@ -1090,29 +1101,45 @@ static int afe_apr_send_pkt(struct q6afe *afe, struct apr_pkt *pkt,
 		wait = &afe->wait;
 	}
 
-	result->opcode = 0;
-	result->status = 0;
+	for (;;) {
+		result->opcode = 0;
+		result->status = 0;
 
-	ret = apr_send_pkt(afe->apr, pkt);
-	if (ret < 0) {
-		dev_err(afe->dev, "packet not transmitted (%d)\n", ret);
-		ret = -EINVAL;
-		goto err;
+		ret = apr_send_pkt(afe->apr, pkt);
+		if (ret < 0) {
+			dev_err(afe->dev, "packet not transmitted (%d)\n", ret);
+			return -EINVAL;
+		}
+
+		ret = wait_event_timeout(*wait, (result->opcode == rsp_opcode),
+					 msecs_to_jiffies(TIMEOUT_MS));
+		if (!ret)
+			return -ETIMEDOUT;
+
+		if ((result->status == ADSP_ENOSERVICE ||
+		     result->status == ADSP_ENOTREADY) &&
+		    time_before(jiffies, deadline)) {
+			msleep(50);
+			continue;
+		}
+
+		if (result->status > 0) {
+			dev_err(afe->dev, "DSP returned error[%x]\n",
+				result->status);
+			return -EINVAL;
+		}
+
+		return 0;
 	}
+}
 
-	ret = wait_event_timeout(*wait, (result->opcode == rsp_opcode),
-				 msecs_to_jiffies(TIMEOUT_MS));
-	if (!ret) {
-		ret = -ETIMEDOUT;
-	} else if (result->status > 0) {
-		dev_err(afe->dev, "DSP returned error[%x]\n",
-			result->status);
-		ret = -EINVAL;
-	} else {
-		ret = 0;
-	}
+static int afe_apr_send_pkt(struct q6afe *afe, struct apr_pkt *pkt,
+			    struct q6afe_port *port, uint32_t rsp_opcode)
+{
+	int ret;
 
-err:
+	mutex_lock(&afe->lock);
+	ret = afe_apr_send_pkt_locked(afe, pkt, port, rsp_opcode);
 	mutex_unlock(&afe->lock);
 
 	return ret;
@@ -1901,6 +1928,9 @@ int q6afe_unvote_lpass_core_hw(struct device *dev, uint32_t hw_block_id,
 	int ret = 0;
 	int pkt_size = APR_HDR_SIZE + sizeof(*vote_cfg);
 
+	if (!client_handle)
+		return 0;
+
 	void *p __free(kfree) = kzalloc(pkt_size, GFP_KERNEL);
 	if (!p)
 		return -ENOMEM;
@@ -1955,12 +1985,15 @@ int q6afe_vote_lpass_core_hw(struct device *dev, uint32_t hw_block_id,
 	strscpy(vote_cfg->client_name, client_name,
 			sizeof(vote_cfg->client_name));
 
-	ret = afe_apr_send_pkt(afe, pkt, NULL,
-			       AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST);
+	mutex_lock(&afe->lock);
+	afe->vote_result = 0;
+	ret = afe_apr_send_pkt_locked(afe, pkt, NULL,
+				      AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST);
+	if (!ret && client_handle)
+		*client_handle = afe->vote_result;
+	mutex_unlock(&afe->lock);
 	if (ret)
 		dev_err(afe->dev, "AFE failed to vote (%d)\n", hw_block_id);
-	else
-		*client_handle = afe->vote_result;
 
 	return ret;
 }

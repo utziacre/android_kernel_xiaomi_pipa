@@ -98,6 +98,7 @@ static void clk_unvote_q6dsp_block(struct clk_hw *hw)
 	struct q6dsp_cc *cc = dev_get_drvdata(clk->dev);
 
 	cc->desc->lpass_unvote_clk(clk->dev, clk->q6dsp_clk_id, clk->handle);
+	clk->handle = 0;
 }
 
 static const struct clk_ops clk_vote_q6dsp_ops = {

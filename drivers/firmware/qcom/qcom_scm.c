@@ -2278,9 +2278,9 @@ bool qcom_scm_dcvs_core_available(void)
 		return false;
 
 	return __qcom_scm_is_call_available(__scm->dev, QCOM_SCM_SVC_DCVS,
-					    QCOM_SCM_DCVS_INIT_64) &&
+					    QCOM_SCM_DCVS_V2_INIT_64) &&
 	       __qcom_scm_is_call_available(__scm->dev, QCOM_SCM_SVC_DCVS,
-					    QCOM_SCM_DCVS_UPDATE_64) &&
+					    QCOM_SCM_DCVS_V2_UPDATE_64) &&
 	       __qcom_scm_is_call_available(__scm->dev, QCOM_SCM_SVC_DCVS,
 					    QCOM_SCM_DCVS_RESET_64);
 }

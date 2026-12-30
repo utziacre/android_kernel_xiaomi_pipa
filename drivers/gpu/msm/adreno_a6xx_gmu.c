@@ -2371,7 +2371,8 @@ static int a6xx_gmu_first_boot(struct adreno_device *adreno_dev)
 	if (ret)
 		goto err;
 
-	icc_set_bw(pwr->icc_path, 0, 0);
+	/* Drop only the temporary boot peak vote while keeping cur_ab intact */
+	icc_set_bw(pwr->icc_path, MBps_to_icc(pwr->cur_ab), 0);
 
 	device->gmu_fault = false;
 
@@ -2495,7 +2496,7 @@ static int a6xx_gmu_acd_set(struct kgsl_device *device, bool val)
 	struct adreno_device *adreno_dev = ADRENO_DEVICE(device);
 	struct a6xx_gmu_device *gmu = to_a6xx_gmu(adreno_dev);
 
-	if (IS_ERR_OR_NULL(gmu->mailbox.channel))
+	if (IS_ERR_OR_NULL(gmu->qmp) && IS_ERR_OR_NULL(gmu->mailbox.channel))
 		return -EINVAL;
 
 	/* Don't do any unneeded work if ACD is already in the correct state */

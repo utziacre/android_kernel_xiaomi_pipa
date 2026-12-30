@@ -10,7 +10,9 @@ static inline int of_fdt_get_ddrtype(void)
 	u32 ddr_type;
 	int ret = -ENOENT;
 
-	np = of_find_node_by_path("/memory");
+	np = of_find_node_by_type(NULL, "memory");
+	if (!np)
+		np = of_find_node_by_path("/memory");
 	if (np) {
 		if (!of_property_read_u32(np, "ddr_device_type", &ddr_type))
 			ret = (int)ddr_type;

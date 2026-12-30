@@ -1479,6 +1479,7 @@ int kgsl_drawobj_cmd_add_cmdlist(struct kgsl_device *device,
 {
 	struct kgsl_command_object obj;
 	struct kgsl_drawobj *baseobj = DRAWOBJ(cmdobj);
+	unsigned int stride = size;
 	int i, ret;
 
 	/* Ignore everything if this is a MARKER */
@@ -1508,7 +1509,7 @@ int kgsl_drawobj_cmd_add_cmdlist(struct kgsl_device *device,
 		if (ret)
 			return ret;
 
-		ptr += sizeof(obj);
+		ptr += stride;
 	}
 
 	return 0;
@@ -1520,6 +1521,7 @@ int kgsl_drawobj_cmd_add_memlist(struct kgsl_device *device,
 {
 	struct kgsl_command_object obj;
 	struct kgsl_drawobj *baseobj = DRAWOBJ(cmdobj);
+	unsigned int stride = size;
 	int i, ret;
 
 	/* Ignore everything if this is a MARKER */
@@ -1555,7 +1557,7 @@ int kgsl_drawobj_cmd_add_memlist(struct kgsl_device *device,
 				return ret;
 		}
 
-		ptr += sizeof(obj);
+		ptr += stride;
 	}
 
 	return 0;
@@ -1597,6 +1599,7 @@ int kgsl_drawobj_sync_add_synclist(struct kgsl_device *device,
 {
 	struct kgsl_command_syncpoint syncpoint;
 	struct kgsl_cmd_syncpoint sync;
+	unsigned int stride = size;
 	int i, ret;
 
 	/* If creating a sync and the data is not there or wrong then error */
@@ -1624,7 +1627,7 @@ int kgsl_drawobj_sync_add_synclist(struct kgsl_device *device,
 		if (ret)
 			return ret;
 
-		ptr += sizeof(syncpoint);
+		ptr += stride;
 	}
 
 	return 0;

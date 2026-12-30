@@ -173,7 +173,7 @@ struct rpmh_bw_votes *adreno_rpmh_build_bw_votes(struct bcm *bcms, int bcm_count
 	if (!votes)
 		return ERR_PTR(-ENOMEM);
 
-	votes->addrs = kcalloc(bcm_count, sizeof(*votes->cmds), GFP_KERNEL);
+	votes->addrs = kcalloc(bcm_count, sizeof(*votes->addrs), GFP_KERNEL);
 	if (!votes->addrs) {
 		adreno_rpmh_free_bw_votes(votes);
 		return ERR_PTR(-ENOMEM);
@@ -194,6 +194,10 @@ struct rpmh_bw_votes *adreno_rpmh_build_bw_votes(struct bcm *bcms, int bcm_count
 		const struct bcm_data *data;
 
 		data = cmd_db_read_aux_data(bcms[i].name, &l);
+		if (IS_ERR_OR_NULL(data) || l < sizeof(*data)) {
+			adreno_rpmh_free_bw_votes(votes);
+			return IS_ERR(data) ? ERR_CAST(data) : ERR_PTR(-EINVAL);
+		}
 
 		votes->addrs[i] = cmd_db_read_addr(bcms[i].name);
 

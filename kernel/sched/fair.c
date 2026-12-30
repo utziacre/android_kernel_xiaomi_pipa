@@ -107,6 +107,13 @@ EXPORT_SYMBOL_GPL(sysctl_sched_base_slice);
 static unsigned int normalized_sysctl_sched_base_slice	= 700000ULL;
 
 /*
+ * Enable latency-criticality aware dynamic EEVDF virtual slices (0/1).
+ * Short-burst interactive tasks receive shorter virtual slices to obtain
+ * earlier EEVDF deadlines and trigger PREEMPT_SHORT against long batch hogs.
+ */
+unsigned int sysctl_sched_lat_slice __read_mostly	= 1;
+
+/*
  * After fork, child runs first. If set to 0 (default) then
  * parent will (try to) run first.
  */
@@ -171,6 +178,15 @@ static const struct ctl_table sched_fair_sysctls[] = {
 		.maxlen         = sizeof(unsigned int),
 		.mode           = 0644,
 		.proc_handler   = proc_dointvec,
+	},
+	{
+		.procname       = "sched_lat_slice",
+		.data           = &sysctl_sched_lat_slice,
+		.maxlen         = sizeof(unsigned int),
+		.mode           = 0644,
+		.proc_handler   = proc_dointvec_minmax,
+		.extra1         = SYSCTL_ZERO,
+		.extra2         = SYSCTL_ONE,
 	},
 #ifdef CONFIG_CFS_BANDWIDTH
 	{
@@ -1319,6 +1335,39 @@ int sched_update_scaling(void)
 static void clear_buddies(struct cfs_rq *cfs_rq, struct sched_entity *se);
 
 /*
+ * Compute a latency-criticality aware EEVDF virtual slice for a task based
+ * on its EWMA execution burst length (burst_avg_us) and Android uclamp hint.
+ * Short-burst interactive/rendering threads receive shorter slices (~0.7-1.4ms)
+ * to gain earlier EEVDF deadlines and activate PREEMPT_SHORT against batch
+ * hogs, while sustained CPU-bound tasks widen up to 1.5x base_slice (~4.2ms).
+ */
+static inline u64 eevdf_task_slice(struct sched_entity *se)
+{
+	u64 base = sysctl_sched_base_slice;
+	struct task_struct *p;
+	u32 burst_us;
+
+	if (!READ_ONCE(sysctl_sched_lat_slice) || !entity_is_task(se))
+		return base;
+
+	p = task_of(se);
+	if (unlikely(task_has_idle_policy(p) || p->policy == SCHED_BATCH))
+		return base + (base >> 1);
+
+	burst_us = se->burst_avg_us;
+	if (uclamp_eff_value(p, UCLAMP_MIN) > 0)
+		burst_us >>= 1;
+
+	if (burst_us < 700)
+		return max_t(u64, base >> 2, 500000ULL);
+	if (burst_us < 1500)
+		return max_t(u64, base >> 1, 700000ULL);
+	if (burst_us < 4000)
+		return base;
+	return base + (base >> 1);
+}
+
+/*
  * XXX: strictly: vd_i += N*r_i/w_i such that: vd_i > ve_i
  * this is probably good enough.
  */
@@ -1327,13 +1376,20 @@ static bool update_deadline(struct cfs_rq *cfs_rq, struct sched_entity *se)
 	if (vruntime_cmp(se->vruntime, "<", se->deadline))
 		return false;
 
+	if (entity_is_task(se)) {
+		u32 slice_us = (u32)min_t(u64, se->slice >> 10, 32768U);
+
+		se->burst_avg_us = min_t(u32, 32768U,
+					 se->burst_avg_us + slice_us);
+	}
+
 	/*
 	 * For EEVDF the virtual time slope is determined by w_i (iow.
 	 * nice) while the request time r_i is determined by
-	 * sysctl_sched_base_slice.
+	 * sysctl_sched_base_slice (modulated by latency-criticality slice).
 	 */
 	if (!se->custom_slice)
-		se->slice = sysctl_sched_base_slice;
+		se->slice = eevdf_task_slice(se);
 
 	/*
 	 * EEVDF: vd_i = ve_i + r_i / w_i
@@ -6462,7 +6518,7 @@ place_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
 	s64 lag = 0;
 
 	if (!se->custom_slice)
-		se->slice = sysctl_sched_base_slice;
+		se->slice = eevdf_task_slice(se);
 	vslice = calc_delta_fair(se->slice, se);
 
 	if (flags & ENQUEUE_QUEUED)
@@ -6735,8 +6791,14 @@ dequeue_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
 		if (task_on_rq_migrating(task_of(se)))
 			action |= DO_DETACH;
 
-		if ((flags & DEQUEUE_SLEEP) && !(flags & DEQUEUE_DELAYED))
+		if ((flags & DEQUEUE_SLEEP) && !(flags & DEQUEUE_DELAYED)) {
+			u32 run_us = (u32)min_t(u64,
+						(se->sum_exec_runtime - se->prev_sum_exec_runtime) >> 10,
+						32768U);
+
 			action |= UPDATE_UTIL_EST;
+			se->burst_avg_us = (se->burst_avg_us * 3 + run_us) >> 2;
+		}
 	}
 
 	/*

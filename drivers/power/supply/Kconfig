@@ -1202,6 +1202,15 @@ config MACSMC_POWER
 
 	  Say Y or M here if you have an Apple Silicon based Mac.
 
+config CHARGER_BQ2597X_PIPA
+	tristate "Xiaomi Pad 6 BQ25970/SC8551/NU2105 2:1 charge pump driver"
+	depends on I2C
+	select REGMAP_I2C
+	help
+	  Say Y here to enable the TI BQ25970 / Southchip SC8551 / NuVolta
+	  NU2105 2:1 charge pump driver for Xiaomi Pad 6 (pipa) USB-PD PPS
+	  fast charging.
+
 config BATTERY_PIPA_FG_MONITOR
 	tristate "Xiaomi Pad 6 PM8150B read-only fuel gauge and SMB5 telemetry"
 	depends on MFD_SPMI_PMIC

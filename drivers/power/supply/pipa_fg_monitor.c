@@ -17,6 +17,7 @@
 #include <linux/bitops.h>
 #include <linux/iio/consumer.h>
 #include <linux/interrupt.h>
+#include <linux/jiffies.h>
 #include <linux/kobject.h>
 #include <linux/math64.h>
 #include <linux/module.h>
@@ -28,6 +29,8 @@
 #include <linux/regmap.h>
 #include <linux/unaligned.h>
 #include <linux/workqueue.h>
+
+#include "bq2597x_pipa.h"
 
 /* PM8150B Fuel Gauge Gen4 offsets relative to BATT_SOC base (0x4000) */
 #define FG_PERPH_TYPE			0x004
@@ -114,6 +117,39 @@
 #define PIPA_CHG_CUTOFF_MC		75000
 #define PIPA_CHG_REC_MC			68000
 
+/* Safe 2:1 PPS charge pump bounds */
+#define PIPA_CP_TEMP_MIN_MC		15000
+#define PIPA_CP_TEMP_EXIT_MIN_MC	12000
+#define PIPA_CP_TEMP_WARM_MC		40000
+#define PIPA_CP_TEMP_MAX_MC		45000
+#define PIPA_CP_CONN_WARN_MC		43000
+#define PIPA_CP_CONN_START_MAX_MC	48000
+#define PIPA_CP_CONN_EXIT_MAX_MC	50000
+#define PIPA_CP_CHG_START_MAX_MC	62000
+#define PIPA_CP_CHG_EXIT_MAX_MC		65000
+#define PIPA_CP_TDIE_WARM_DC		850
+#define PIPA_CP_TDIE_EXIT_DC		1100
+#define PIPA_CP_VBAT_START_MIN_MV	3500
+#define PIPA_CP_VBAT_START_MAX_MV	4360
+#define PIPA_CP_VBAT_TARGET_MV		4420
+#define PIPA_CP_VBAT_HARD_MAX_MV	4440
+#define PIPA_CP_SOC_START_MAX		85
+#define PIPA_CP_SOC_EXIT_MAX		88
+#define PIPA_CP_IBUS_MAX_MA		3000
+#define PIPA_CP_IBUS_WARM_MA		2000
+#define PIPA_CP_IBAT_MAX_MA		5600
+#define PIPA_CP_IBAT_WARM_MA		3800
+#define PIPA_CP_VBUS_MAX_MV		10500
+#define PIPA_CP_TAPER_VBAT_MV		4410
+#define PIPA_CP_TAPER_IBUS_MA		800
+#define PIPA_CP_TAPER_TICKS		6
+
+enum pipa_cp_state {
+	PIPA_CP_IDLE = 0,
+	PIPA_CP_PREP,
+	PIPA_CP_ACTIVE,
+};
+
 struct pipa_fg {
 	struct device *dev;
 	struct regmap *regmap;
@@ -129,6 +165,16 @@ struct pipa_fg {
 	struct iio_channel *chg_temp;
 	struct delayed_work poll_work;
 	struct mutex policy_lock;
+	struct bq2597x_pipa *cp;
+	enum pipa_cp_state cp_state;
+	bool cp_enabled;
+	unsigned int cp_prep_ticks;
+	unsigned int cp_taper_ticks;
+	unsigned int pps_vmax_mv;
+	unsigned int pps_imax_ma;
+	unsigned int pps_vreq_mv;
+	unsigned int pps_ireq_ma;
+	unsigned long cp_cooldown_until;
 	int last_quick_charge_type;
 	bool tcpm_owned;
 	bool charging_control;
@@ -142,6 +188,20 @@ struct pipa_fg {
 	unsigned int applied_fv_mv;
 	u32 base;
 };
+
+static bool pipa_tcpm_is_pd(int usb_type)
+{
+	return usb_type == POWER_SUPPLY_USB_TYPE_PD ||
+	       usb_type == POWER_SUPPLY_USB_TYPE_PD_PPS ||
+	       usb_type == POWER_SUPPLY_USB_TYPE_PD_PPS_SPR_AVS ||
+	       usb_type == POWER_SUPPLY_USB_TYPE_PD_SPR_AVS;
+}
+
+static bool pipa_tcpm_is_pps(int usb_type)
+{
+	return usb_type == POWER_SUPPLY_USB_TYPE_PD_PPS ||
+	       usb_type == POWER_SUPPLY_USB_TYPE_PD_PPS_SPR_AVS;
+}
 
 static int pipa_tcpm_report(enum power_supply_property prop,
 			    union power_supply_propval *val)
@@ -159,12 +219,26 @@ static int pipa_tcpm_report(enum power_supply_property prop,
 		return -ENODATA;
 	}
 	ret = power_supply_get_property(psy, POWER_SUPPLY_PROP_ONLINE, &online);
-	if (!ret && online.intval != 1) {
+	if (!ret && online.intval < 1) {
 		val->intval = POWER_SUPPLY_USB_TYPE_UNKNOWN;
 		ret = (prop == POWER_SUPPLY_PROP_USB_TYPE) ? 0 : -ENODATA;
 	} else if (!ret) {
 		ret = power_supply_get_property(psy, prop, val);
 	}
+	power_supply_put(psy);
+	return ret;
+}
+
+static int pipa_tcpm_set_prop(enum power_supply_property prop, int intval)
+{
+	struct power_supply *psy;
+	union power_supply_propval val = { .intval = intval };
+	int ret;
+
+	psy = power_supply_get_by_name(PIPA_TCPM_PSY_NAME);
+	if (!psy)
+		return -ENODEV;
+	ret = power_supply_set_property(psy, prop, &val);
 	power_supply_put(psy);
 	return ret;
 }
@@ -229,6 +303,10 @@ static int pipa_usb_get_property(struct power_supply *psy,
 			ret = pipa_tcpm_report(prop, val);
 			if (ret)
 				return ret;
+			if (val->intval == POWER_SUPPLY_USB_TYPE_PD_PPS_SPR_AVS)
+				val->intval = POWER_SUPPLY_USB_TYPE_PD_PPS;
+			else if (val->intval == POWER_SUPPLY_USB_TYPE_PD_SPR_AVS)
+				val->intval = POWER_SUPPLY_USB_TYPE_PD;
 			if (val->intval != POWER_SUPPLY_USB_TYPE_UNKNOWN)
 				return 0;
 		}
@@ -331,7 +409,7 @@ static ssize_t real_type_show(struct device *dev, struct device_attribute *attr,
 		ret = pipa_tcpm_report(POWER_SUPPLY_PROP_USB_TYPE, &type);
 		if (ret)
 			return ret;
-		if (type.intval == POWER_SUPPLY_USB_TYPE_PD) {
+		if (pipa_tcpm_is_pd(type.intval)) {
 			name = "USB_PD";
 			goto out;
 		}
@@ -395,7 +473,8 @@ static const struct power_supply_desc pipa_usb_desc = {
 		     BIT(POWER_SUPPLY_USB_TYPE_CDP) |
 		     BIT(POWER_SUPPLY_USB_TYPE_DCP) |
 		     BIT(POWER_SUPPLY_USB_TYPE_C) |
-		     BIT(POWER_SUPPLY_USB_TYPE_PD),
+		     BIT(POWER_SUPPLY_USB_TYPE_PD) |
+		     BIT(POWER_SUPPLY_USB_TYPE_PD_PPS),
 	.properties = pipa_usb_properties,
 	.num_properties = ARRAY_SIZE(pipa_usb_properties),
 	.get_property = pipa_usb_get_property,
@@ -576,6 +655,10 @@ static int pipa_fg_get_property(struct power_supply *psy,
 		return ret;
 
 	case POWER_SUPPLY_PROP_CHARGE_TYPE:
+		if (fg->cp_state == PIPA_CP_ACTIVE) {
+			val->intval = POWER_SUPPLY_CHARGE_TYPE_FAST;
+			return 0;
+		}
 		ret = regmap_read(fg->regmap, SMB5_CHGR_STATUS_1, &status);
 		if (ret)
 			return ret;
@@ -640,6 +723,10 @@ static int pipa_fg_get_property(struct power_supply *psy,
 		return ret;
 
 	case POWER_SUPPLY_PROP_STATUS:
+		if (fg->cp_state == PIPA_CP_ACTIVE) {
+			val->intval = POWER_SUPPLY_STATUS_CHARGING;
+			return 0;
+		}
 		ret = regmap_read(fg->regmap, SMB5_DCDC_POWER_PATH_STATUS, &status);
 		if (ret)
 			return ret;
@@ -910,9 +997,76 @@ static ssize_t smb5_snapshot_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(smb5_snapshot);
 
+static ssize_t cp_enabled_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	struct pipa_fg *fg = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%u\n", fg->cp_enabled ? 1 : 0);
+}
+
+static ssize_t cp_enabled_store(struct device *dev,
+				struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct pipa_fg *fg = dev_get_drvdata(dev);
+	bool enable;
+	int ret;
+
+	ret = kstrtobool(buf, &enable);
+	if (ret)
+		return ret;
+
+	mutex_lock(&fg->policy_lock);
+	fg->cp_enabled = enable;
+	if (enable)
+		fg->cp_cooldown_until = 0;
+	mutex_unlock(&fg->policy_lock);
+
+	pipa_charging_policy_update(fg);
+	return count;
+}
+static DEVICE_ATTR_RW(cp_enabled);
+
+static ssize_t cp_status_show(struct device *dev,
+			      struct device_attribute *attr, char *buf)
+{
+	struct pipa_fg *fg = dev_get_drvdata(dev);
+	static const char * const state_names[] = { "idle", "prep", "active" };
+	struct bq2597x_telemetry t = {};
+	const char *vendor = "none";
+	bool has_telem = false;
+
+	mutex_lock(&fg->policy_lock);
+	if (!fg->cp)
+		fg->cp = bq2597x_pipa_get();
+	if (fg->cp) {
+		vendor = bq2597x_pipa_vendor_name(fg->cp);
+		has_telem = !bq2597x_pipa_get_telemetry(fg->cp, &t);
+	}
+	mutex_unlock(&fg->policy_lock);
+
+	if (!has_telem)
+		return sysfs_emit(buf, "state=%s vendor=%s enabled=%u\n",
+				  state_names[fg->cp_state], vendor,
+				  fg->cp_enabled ? 1 : 0);
+
+	return sysfs_emit(buf,
+			  "state=%s vendor=%s enabled=%u pps_vreq=%umV pps_ireq=%umA vbus=%dmV vbat=%dmV ibus=%dmA tdie=%d.%dC sw=%d fault=0x%x\n",
+			  state_names[fg->cp_state], vendor,
+			  fg->cp_enabled ? 1 : 0,
+			  fg->pps_vreq_mv, fg->pps_ireq_ma,
+			  t.vbus_mv, t.vbat_mv, t.ibus_ma,
+			  t.tdie_dc / 10, abs(t.tdie_dc % 10),
+			  t.switching, t.fault_mask);
+}
+static DEVICE_ATTR_RO(cp_status);
+
 static struct attribute *pipa_fg_attrs[] = {
 	&dev_attr_charge_temperatures.attr,
 	&dev_attr_charging_control.attr,
+	&dev_attr_cp_enabled.attr,
+	&dev_attr_cp_status.attr,
 	&dev_attr_smb5_snapshot.attr,
 	NULL,
 };
@@ -970,7 +1124,7 @@ static unsigned int pipa_compute_icl_target(struct pipa_fg *fg,
 
 	if (fg->tcpm_owned) {
 		ret = pipa_tcpm_report(POWER_SUPPLY_PROP_USB_TYPE, &val);
-		if (!ret && val.intval == POWER_SUPPLY_USB_TYPE_PD &&
+		if (!ret && pipa_tcpm_is_pd(val.intval) &&
 		    pipa_pd_regs_safe(fg)) {
 			union power_supply_propval vmax = {}, imax = {};
 			unsigned int pd_ma, cap_ma;
@@ -1000,6 +1154,234 @@ static unsigned int pipa_compute_icl_target(struct pipa_fg *fg,
 	}
 
 	return PIPA_ICL_BASE_MA;
+}
+
+static void pipa_cp_stop_locked(struct pipa_fg *fg, const char *reason,
+				unsigned int cooldown_sec)
+{
+	if (fg->cp_state == PIPA_CP_IDLE)
+		return;
+
+	dev_info(fg->dev, "PPS charge pump stopping: %s\n", reason);
+	if (fg->cp)
+		bq2597x_pipa_set_enable(fg->cp, false);
+
+	/* Return TCPM to fixed PDO (1 = TCPM_PSY_FIXED_ONLINE) */
+	pipa_tcpm_set_prop(POWER_SUPPLY_PROP_ONLINE, 1);
+
+	fg->cp_state = PIPA_CP_IDLE;
+	fg->cp_prep_ticks = 0;
+	fg->cp_taper_ticks = 0;
+	fg->pps_vreq_mv = 0;
+	fg->pps_ireq_ma = 0;
+	if (cooldown_sec)
+		fg->cp_cooldown_until = jiffies + cooldown_sec * HZ;
+}
+
+/*
+ * Coordinate 2:1 charge pump with USB-PD PPS under strict thermal, voltage,
+ * current, and hardware watchdog limits. Returns true if the charge pump
+ * currently owns charging (caller should keep SMB5 charging paused).
+ */
+static bool pipa_cp_step_locked(struct pipa_fg *fg, int t_cold, int t_hot,
+				int conn_temp, int chg_temp, int vbatt_uv,
+				bool usb_sink)
+{
+	union power_supply_propval usb_type = {}, soc = {}, ibatt = {};
+	union power_supply_propval vmax = {}, imax = {};
+	struct bq2597x_telemetry t;
+	int vbatt_mv = vbatt_uv / 1000;
+	int ibatt_ma = 0;
+	unsigned int ibus_limit, ibat_limit, next_vreq;
+
+	if (!fg->tcpm_owned)
+		return false;
+
+	if (!usb_sink) {
+		pipa_cp_stop_locked(fg, "usb unplugged", 0);
+		fg->cp_cooldown_until = 0;
+		return false;
+	}
+
+	if (!fg->charging_control || !fg->cp_enabled ||
+	    fg->user_charging_disabled || fg->jeita_suspend) {
+		pipa_cp_stop_locked(fg, "policy disabled", 30);
+		return false;
+	}
+
+	if (!fg->cp)
+		fg->cp = bq2597x_pipa_get();
+	if (!fg->cp)
+		return false;
+
+	if (pipa_fg_get_property(fg->psy, POWER_SUPPLY_PROP_CAPACITY, &soc))
+		soc.intval = 100;
+	if (!pipa_fg_get_property(fg->psy, POWER_SUPPLY_PROP_CURRENT_NOW, &ibatt))
+		ibatt_ma = max(0, ibatt.intval / 1000);
+
+	if (fg->cp_state == PIPA_CP_IDLE) {
+		if (time_before(jiffies, fg->cp_cooldown_until))
+			return false;
+		if (!pipa_pd_regs_safe(fg))
+			return false;
+		if (pipa_tcpm_report(POWER_SUPPLY_PROP_USB_TYPE, &usb_type) ||
+		    !pipa_tcpm_is_pps(usb_type.intval))
+			return false;
+		if (t_cold < PIPA_CP_TEMP_MIN_MC || t_hot >= PIPA_CP_TEMP_MAX_MC ||
+		    conn_temp >= PIPA_CP_CONN_START_MAX_MC ||
+		    chg_temp >= PIPA_CP_CHG_START_MAX_MC)
+			return false;
+		if (vbatt_mv < PIPA_CP_VBAT_START_MIN_MV ||
+		    vbatt_mv > PIPA_CP_VBAT_START_MAX_MV ||
+		    soc.intval >= PIPA_CP_SOC_START_MAX)
+			return false;
+		if (fg->user_fcc_max_ua && fg->user_fcc_max_ua < 2500000)
+			return false;
+		if (bq2597x_pipa_get_telemetry(fg->cp, &t) || t.tdie_dc >= 1000)
+			return false;
+
+		bq2597x_pipa_clear_faults(fg->cp);
+
+		/* Activate USB-PD PPS (2 = TCPM_PSY_PPS_ONLINE) */
+		if (pipa_tcpm_set_prop(POWER_SUPPLY_PROP_ONLINE, 2)) {
+			fg->cp_cooldown_until = jiffies + 30 * HZ;
+			return false;
+		}
+
+		if (pipa_tcpm_report(POWER_SUPPLY_PROP_VOLTAGE_MAX, &vmax) ||
+		    pipa_tcpm_report(POWER_SUPPLY_PROP_CURRENT_MAX, &imax) ||
+		    vmax.intval < 9000000 || imax.intval < 2000000) {
+			pipa_tcpm_set_prop(POWER_SUPPLY_PROP_ONLINE, 1);
+			fg->cp_cooldown_until = jiffies + 60 * HZ;
+			return false;
+		}
+
+		fg->pps_vmax_mv = min_t(unsigned int, vmax.intval / 1000,
+					PIPA_CP_VBUS_MAX_MV);
+		fg->pps_imax_ma = min_t(unsigned int, imax.intval / 1000,
+					PIPA_CP_IBUS_MAX_MA);
+		fg->pps_ireq_ma = (fg->pps_imax_ma / 50) * 50;
+		fg->pps_vreq_mv = clamp_t(unsigned int,
+					  ((2 * vbatt_mv + 200) / 20) * 20,
+					  7200, fg->pps_vmax_mv);
+
+		pipa_smb5_set_charging_en(fg, false);
+		pipa_smb5_reset_icl(fg);
+
+		if (pipa_tcpm_set_prop(POWER_SUPPLY_PROP_CURRENT_NOW,
+				       fg->pps_ireq_ma * 1000) ||
+		    pipa_tcpm_set_prop(POWER_SUPPLY_PROP_VOLTAGE_NOW,
+				       fg->pps_vreq_mv * 1000)) {
+			pipa_tcpm_set_prop(POWER_SUPPLY_PROP_ONLINE, 1);
+			fg->cp_cooldown_until = jiffies + 30 * HZ;
+			return false;
+		}
+
+		fg->cp_state = PIPA_CP_PREP;
+		fg->cp_prep_ticks = 0;
+		fg->cp_taper_ticks = 0;
+		dev_info(fg->dev,
+			 "PPS prep: vendor=%s vbat=%dmV vreq=%umV ireq=%umA (max %umV/%umA)\n",
+			 bq2597x_pipa_vendor_name(fg->cp), vbatt_mv,
+			 fg->pps_vreq_mv, fg->pps_ireq_ma,
+			 fg->pps_vmax_mv, fg->pps_imax_ma);
+		return true;
+	}
+
+	if (bq2597x_pipa_get_telemetry(fg->cp, &t)) {
+		pipa_cp_stop_locked(fg, "telemetry read error", 60);
+		return false;
+	}
+
+	if (t_cold < PIPA_CP_TEMP_EXIT_MIN_MC || t_hot >= PIPA_CP_TEMP_MAX_MC ||
+	    conn_temp >= PIPA_CP_CONN_EXIT_MAX_MC ||
+	    chg_temp >= PIPA_CP_CHG_EXIT_MAX_MC ||
+	    t.tdie_dc >= PIPA_CP_TDIE_EXIT_DC ||
+	    vbatt_mv >= PIPA_CP_VBAT_HARD_MAX_MV ||
+	    soc.intval >= PIPA_CP_SOC_EXIT_MAX) {
+		pipa_cp_stop_locked(fg, "thermal/voltage/soc limit", 120);
+		return false;
+	}
+
+	if (t.fault_mask) {
+		dev_warn(fg->dev, "PPS charge pump fault mask=%#x\n", t.fault_mask);
+		pipa_cp_stop_locked(fg, "hardware fault", 120);
+		return false;
+	}
+
+	if (fg->cp_state == PIPA_CP_PREP) {
+		fg->cp_prep_ticks++;
+		if (!t.vbus_err_hi && !t.vbus_err_lo &&
+		    t.vbus_mv >= 2 * vbatt_mv + 60 &&
+		    t.vbus_mv <= 2 * vbatt_mv + 700) {
+			if (bq2597x_pipa_set_enable(fg->cp, true)) {
+				pipa_cp_stop_locked(fg, "cp enable failed", 60);
+				return false;
+			}
+			fg->cp_state = PIPA_CP_ACTIVE;
+			dev_info(fg->dev,
+				 "PPS 2:1 charge pump active: vbus=%dmV vbat=%dmV vreq=%umV\n",
+				 t.vbus_mv, t.vbat_mv, fg->pps_vreq_mv);
+			return true;
+		}
+		if (fg->cp_prep_ticks >= 4) {
+			pipa_cp_stop_locked(fg, "vbus settle timeout", 60);
+			return false;
+		}
+		return true;
+	}
+
+	/* PIPA_CP_ACTIVE */
+	if (!t.charging) {
+		pipa_cp_stop_locked(fg, "cp stopped switching", 60);
+		return false;
+	}
+
+	bq2597x_pipa_kick_wdt(fg->cp);
+
+	if (vbatt_mv >= PIPA_CP_TAPER_VBAT_MV && t.ibus_ma < PIPA_CP_TAPER_IBUS_MA) {
+		if (++fg->cp_taper_ticks >= PIPA_CP_TAPER_TICKS) {
+			pipa_cp_stop_locked(fg, "taper complete", 180);
+			return false;
+		}
+	} else {
+		fg->cp_taper_ticks = 0;
+	}
+
+	ibus_limit = fg->pps_imax_ma;
+	ibat_limit = PIPA_CP_IBAT_MAX_MA;
+	if (t_hot >= PIPA_CP_TEMP_WARM_MC ||
+	    t.tdie_dc >= PIPA_CP_TDIE_WARM_DC ||
+	    conn_temp >= PIPA_CP_CONN_WARN_MC) {
+		ibus_limit = min(ibus_limit, (unsigned int)PIPA_CP_IBUS_WARM_MA);
+		ibat_limit = min(ibat_limit, (unsigned int)PIPA_CP_IBAT_WARM_MA);
+	}
+	if (fg->user_fcc_max_ua)
+		ibat_limit = min(ibat_limit, fg->user_fcc_max_ua / 1000);
+
+	next_vreq = fg->pps_vreq_mv;
+	if (vbatt_mv > PIPA_CP_VBAT_TARGET_MV ||
+	    t.ibus_ma > (int)ibus_limit + 100 ||
+	    ibatt_ma > (int)ibat_limit + 200) {
+		unsigned int min_vreq = max_t(unsigned int, 7000,
+					      ((2 * vbatt_mv + 80) / 20) * 20);
+		next_vreq = (fg->pps_vreq_mv > min_vreq + 40) ?
+			    fg->pps_vreq_mv - 40 : min_vreq;
+	} else if (vbatt_mv < PIPA_CP_VBAT_TARGET_MV - 20 &&
+		   t.ibus_ma + 150 < (int)ibus_limit &&
+		   ibatt_ma + 300 < (int)ibat_limit) {
+		next_vreq = min(fg->pps_vreq_mv + 20, fg->pps_vmax_mv);
+	}
+
+	if (next_vreq != fg->pps_vreq_mv) {
+		if (!pipa_tcpm_set_prop(POWER_SUPPLY_PROP_VOLTAGE_NOW,
+					next_vreq * 1000))
+			fg->pps_vreq_mv = next_vreq;
+	}
+
+	pipa_smb5_set_charging_en(fg, false);
+	pipa_smb5_reset_icl(fg);
+	return true;
 }
 
 static void pipa_charging_policy_update(struct pipa_fg *fg)
@@ -1116,11 +1498,18 @@ static void pipa_charging_policy_update(struct pipa_fg *fg)
 
 	pipa_smb5_set_fv_mv(fg, fv_mv);
 	pipa_smb5_set_fcc_ma(fg, fcc_ma);
+
+	usb_sink = (usbin_rt & BIT(4)) && !(typec_misc & BIT(6));
+	if (pipa_cp_step_locked(fg, t_cold, t_hot, conn_temp, chg_temp,
+				vbatt.intval, usb_sink)) {
+		mutex_unlock(&fg->policy_lock);
+		return;
+	}
+
 	pipa_smb5_set_charging_en(fg, !fg->user_charging_disabled &&
 				      !fg->jeita_suspend);
 
 	/* Bounded step-ramped USB ICL control; immediately reset on unplug. */
-	usb_sink = (usbin_rt & BIT(4)) && !(typec_misc & BIT(6));
 	if (!usb_sink) {
 		pipa_smb5_reset_icl(fg);
 		mutex_unlock(&fg->policy_lock);
@@ -1172,6 +1561,7 @@ static void pipa_charging_policy_update(struct pipa_fg *fg)
 	return;
 
 fail_safe:
+	pipa_cp_stop_locked(fg, "adc read error", 60);
 	pipa_smb5_set_fv_mv(fg, PIPA_FV_NORMAL_MV);
 	pipa_smb5_reset_icl(fg);
 	mutex_unlock(&fg->policy_lock);
@@ -1195,10 +1585,12 @@ static int pipa_quick_charge_type(struct pipa_fg *fg)
 	    val.intval != POWER_SUPPLY_HEALTH_COOL &&
 	    val.intval != POWER_SUPPLY_HEALTH_WARM)
 		return 0;
+	if (fg->cp_state == PIPA_CP_ACTIVE)
+		return 2;
 	ret = pipa_usb_get_property(fg->usb, POWER_SUPPLY_PROP_USB_TYPE, &val);
 	if (ret)
 		return ret;
-	return val.intval == POWER_SUPPLY_USB_TYPE_PD;
+	return pipa_tcpm_is_pd(val.intval) ? 1 : 0;
 }
 
 static ssize_t quick_charge_type_show(struct device *dev,
@@ -1274,7 +1666,10 @@ static void pipa_fg_poll(struct work_struct *work)
 	power_supply_changed(fg->psy);
 	power_supply_changed(fg->usb);
 
-	interval_ms = pipa_usb_is_present(fg) ? 2000 : 5000;
+	if (fg->cp_state != PIPA_CP_IDLE)
+		interval_ms = 500;
+	else
+		interval_ms = pipa_usb_is_present(fg) ? 2000 : 5000;
 	queue_delayed_work(system_freezable_wq, &fg->poll_work,
 			   msecs_to_jiffies(interval_ms));
 }
@@ -1284,6 +1679,13 @@ static void pipa_fg_stop(void *data)
 	struct pipa_fg *fg = data;
 
 	cancel_delayed_work_sync(&fg->poll_work);
+	mutex_lock(&fg->policy_lock);
+	pipa_cp_stop_locked(fg, "driver stop", 0);
+	if (fg->cp) {
+		bq2597x_pipa_put(fg->cp);
+		fg->cp = NULL;
+	}
+	mutex_unlock(&fg->policy_lock);
 }
 
 static irqreturn_t pipa_usb_plugin_irq(int irq, void *data)
@@ -1345,6 +1747,7 @@ static int pipa_fg_probe(struct platform_device *pdev)
 	fg->dev = &pdev->dev;
 	fg->last_quick_charge_type = -1;
 	fg->charging_control = true;
+	fg->cp_enabled = true;
 	fg->sw_health = POWER_SUPPLY_HEALTH_GOOD;
 	fg->applied_icl_ma = PIPA_ICL_BASE_MA;
 	mutex_init(&fg->policy_lock);

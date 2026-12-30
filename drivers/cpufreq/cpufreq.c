@@ -762,7 +762,25 @@ static ssize_t store_##file_name					\
 	return ret >= 0 ? count : ret;					\
 }
 
-store_one(scaling_min_freq, min);
+static bool lock_min_freq = true;
+module_param(lock_min_freq, bool, 0644);
+
+static ssize_t store_scaling_min_freq(struct cpufreq_policy *policy,
+				      const char *buf, size_t count)
+{
+	unsigned long val;
+	int ret;
+
+	ret = kstrtoul(buf, 0, &val);
+	if (ret)
+		return ret;
+
+	if (READ_ONCE(lock_min_freq))
+		return count;
+
+	ret = freq_qos_update_request(&policy->min_freq_req, val);
+	return ret >= 0 ? count : ret;
+}
 store_one(scaling_max_freq, max);
 
 /*

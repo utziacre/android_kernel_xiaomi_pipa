@@ -9,6 +9,7 @@
 
 #include <linux/kernel.h>
 #include <linux/kmod.h>
+#include <linux/moduleparam.h>
 #include <linux/sched.h>
 #include <linux/debugfs.h>
 #include <linux/devfreq_cooling.h>
@@ -1566,6 +1567,9 @@ static ssize_t target_freq_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(target_freq);
 
+static bool lock_gpu_min_freq = true;
+module_param(lock_gpu_min_freq, bool, 0644);
+
 static ssize_t min_freq_store(struct device *dev, struct device_attribute *attr,
 			      const char *buf, size_t count)
 {
@@ -1583,6 +1587,10 @@ static ssize_t min_freq_store(struct device *dev, struct device_attribute *attr,
 	ret = sscanf(buf, "%lu", &value);
 	if (ret != 1)
 		return -EINVAL;
+
+	if (READ_ONCE(lock_gpu_min_freq) && df->dev.parent &&
+	    of_device_is_compatible(df->dev.parent->of_node, "qcom,kgsl-3d0"))
+		return count;
 
 	/* Round down to kHz for PM QoS */
 	ret = dev_pm_qos_update_request(&df->user_min_freq_req,

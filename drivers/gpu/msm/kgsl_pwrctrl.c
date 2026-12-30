@@ -7,6 +7,7 @@
 #include <linux/clk/qcom.h>
 #include <linux/interconnect.h>
 #include <linux/iopoll.h>
+#include <linux/moduleparam.h>
 #include <linux/version.h>
 #if (KERNEL_VERSION(6, 3, 0) <= LINUX_VERSION_CODE)
 #include <linux/firmware/qcom/qcom_scm.h>
@@ -438,6 +439,7 @@ static void kgsl_pwrctrl_min_pwrlevel_set(struct kgsl_device *device,
 					int level)
 {
 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
+	unsigned int old_min, target_level;
 
 	if (level > pwr->min_render_pwrlevel)
 		level = pwr->min_render_pwrlevel;
@@ -448,15 +450,56 @@ static void kgsl_pwrctrl_min_pwrlevel_set(struct kgsl_device *device,
 	if (level < pwr->max_pwrlevel)
 		level = pwr->max_pwrlevel;
 
+	old_min = pwr->min_pwrlevel;
+	target_level = pwr->active_pwrlevel;
+
+	if (level < old_min) {
+		/*
+		 * Tightening the floor (boosting GPU frequency): save the
+		 * pre-boost level so relaxing min_pwrlevel later restores it
+		 * immediately instead of stranding the GPU at the boosted OPP.
+		 */
+		if (!pwr->min_boost_active && pwr->active_pwrlevel > level) {
+			pwr->min_boost_pwrlevel = pwr->active_pwrlevel;
+			pwr->min_boost_active = true;
+		}
+	} else if (level > old_min) {
+		/*
+		 * Relaxing the floor: if the GPU is still pinned on the old
+		 * forced floor, immediately step back toward the saved level.
+		 */
+		if (pwr->min_boost_active) {
+			if (pwr->active_pwrlevel == old_min) {
+				target_level = min_t(unsigned int, level,
+						     pwr->min_boost_pwrlevel);
+				if (target_level >= pwr->min_boost_pwrlevel)
+					pwr->min_boost_active = false;
+			} else {
+				pwr->min_boost_active = false;
+			}
+		}
+	}
+
 	pwr->min_pwrlevel = level;
 
 	if (device->ftbl->gmu_based_dcvs_pwr_ops(device, level, GPU_PWRLEVEL_OP_MIN_PWRLEVEL)) {
 		/* Update the current level using the new limit */
-		kgsl_pwrctrl_pwrlevel_change(device, pwr->active_pwrlevel);
+		kgsl_pwrctrl_pwrlevel_change(device, target_level);
+		if (device->pwrscale.enabled &&
+		    device->pwrscale.devfreq_enabled &&
+		    device->state != KGSL_STATE_SLUMBER &&
+		    device->pwrscale.devfreq_notify_worker) {
+			device->pwrscale.next_governor_call = 0;
+			kthread_queue_work(device->pwrscale.devfreq_notify_worker,
+					   &device->pwrscale.devfreq_notify_work);
+		}
 	}
 
 	kgsl_mutex_unlock(&device->mutex);
 }
+
+static bool lock_min_freq = true;
+module_param(lock_min_freq, bool, 0644);
 
 static ssize_t min_pwrlevel_store(struct device *dev,
 				struct device_attribute *attr, const char *buf,
@@ -469,6 +512,9 @@ static ssize_t min_pwrlevel_store(struct device *dev,
 	ret = kstrtou32(buf, 0, &level);
 	if (ret)
 		return ret;
+
+	if (READ_ONCE(lock_min_freq))
+		return count;
 
 	kgsl_pwrctrl_min_pwrlevel_set(device, level);
 
@@ -961,6 +1007,9 @@ static ssize_t _min_clock_mhz_store(struct kgsl_device *device,
 	ret = kstrtou32(buf, 0, &freq);
 	if (ret)
 		return ret;
+
+	if (READ_ONCE(lock_min_freq))
+		return count;
 
 	freq *= 1000000;
 	level = _get_nearest_pwrlevel(pwr, freq);

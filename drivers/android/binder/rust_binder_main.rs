@@ -330,8 +330,32 @@ impl kernel::Module for BinderModule {
             return Err(Error::from_errno(ret));
         }
 
+        #[cfg(CONFIG_MILLET)]
+        // SAFETY: `rust_binder_query_uid_busy` is a static C-ABI function valid for kernel lifetime.
+        unsafe {
+            bindings::millet_binder_register_query(Some(rust_binder_query_uid_busy));
+        }
+
         Ok(Self { _netlink: netlink })
     }
+}
+
+#[cfg(CONFIG_MILLET)]
+unsafe extern "C" fn rust_binder_query_uid_busy(uid: u32) -> bool {
+    let Ok(ctxs) = crate::context::get_all_contexts() else {
+        return false;
+    };
+    for ctx in ctxs {
+        let Ok(procs) = ctx.get_all_procs() else {
+            continue;
+        };
+        for proc in procs {
+            if proc.task.uid().into_uid_in_current_ns() == uid && proc.has_pending_work() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Makes the inner type Sync.

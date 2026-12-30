@@ -8,6 +8,7 @@
 
 #include <uapi/linux/android/binder.h>
 #include <uapi/linux/android/binderfs.h>
+#include <linux/millet_binder.h>
 
 /*
  * These symbols are exposed by `rust_binderfs.c` and exist here so that Rust

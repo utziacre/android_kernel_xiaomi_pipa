@@ -142,7 +142,7 @@ pub(crate) struct Transaction {
     #[pin]
     allocation: SpinLock<Option<Allocation>>,
     is_outstanding: Atomic<bool>,
-    code: u32,
+    pub(crate) code: u32,
     pub(crate) flags: TransactionFlags,
     data_size: usize,
     offsets_size: usize,

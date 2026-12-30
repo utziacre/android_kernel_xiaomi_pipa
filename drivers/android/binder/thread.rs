@@ -561,6 +561,12 @@ impl Thread {
     // #[export_name] is a temporary workaround so that ps output does not become unreadable from
     // mangled symbol names.
     #[export_name = "rust_binder_waitlcl"]
+    #[cfg(CONFIG_MILLET)]
+    pub(crate) fn has_pending_work(&self) -> bool {
+        let inner = self.inner.lock();
+        !inner.work_list.is_empty() || inner.current_transaction.is_some()
+    }
+
     fn get_work_local(self: &Arc<Self>, wait: bool) -> Result<Option<DLArc<dyn DeliverToRead>>> {
         let mut inner = self.inner.lock();
         if inner.looper_need_return {
@@ -1461,6 +1467,17 @@ impl Thread {
     fn transaction_inner(self: &Arc<Self>, info: &mut TransactionInfo) -> BinderResult {
         let node_ref = self.process.get_transaction_node(info.target_handle)?;
         info.to_pid = node_ref.node.owner.task.pid();
+        #[cfg(CONFIG_MILLET)]
+        // SAFETY: `owner.task` and `self.process.task` are live `ARef<Task>` pointers.
+        unsafe {
+            bindings::millet_binder_notify_trans(
+                node_ref.node.owner.task.as_ptr(),
+                self.process.task.as_ptr(),
+                self.id,
+                false,
+                info.code,
+            );
+        }
         security::binder_transaction(&self.process.cred, &node_ref.node.owner.cred)?;
         // TODO: We need to ensure that there isn't a pending transaction in the work queue. How
         // could this happen?
@@ -1517,6 +1534,17 @@ impl Thread {
 
         info.to_tid = orig.from.id;
         info.to_pid = orig.from.process.task.pid();
+        #[cfg(CONFIG_MILLET)]
+        // SAFETY: Both tasks are owned by live `Arc<Process>` references.
+        unsafe {
+            bindings::millet_binder_notify_reply(
+                orig.from.process.task.as_ptr(),
+                self.process.task.as_ptr(),
+                self.id,
+                false,
+                info.code,
+            );
+        }
 
         // We need to complete the transaction even if we cannot complete building the reply.
         if let Err(err) = (|| -> BinderResult<_> {
@@ -1564,8 +1592,32 @@ impl Thread {
     fn oneway_transaction_inner(self: &Arc<Self>, info: &mut TransactionInfo) -> BinderResult {
         let node_ref = self.process.get_transaction_node(info.target_handle)?;
         info.to_pid = node_ref.node.owner.task.pid();
+        #[cfg(CONFIG_MILLET)]
+        // SAFETY: Both tasks are owned by live `Arc<Process>` references.
+        unsafe {
+            bindings::millet_binder_notify_trans(
+                node_ref.node.owner.task.as_ptr(),
+                self.process.task.as_ptr(),
+                self.id,
+                true,
+                info.code,
+            );
+        }
         security::binder_transaction(&self.process.cred, &node_ref.node.owner.cred)?;
         let transaction = Transaction::new(node_ref, None, self, info)?;
+        #[cfg(CONFIG_MILLET)]
+        if info.oneway_spam_suspect {
+            // SAFETY: Both tasks are owned by live `Arc<Process>` references.
+            unsafe {
+                bindings::millet_binder_notify_buf_warn(
+                    transaction.to.task.as_ptr(),
+                    self.process.task.as_ptr(),
+                    self.id,
+                    true,
+                    info.code,
+                );
+            }
+        }
         let code = if self.process.is_oneway_spam_detection_enabled() && info.oneway_spam_suspect {
             BR_ONEWAY_SPAM_SUSPECT
         } else {
@@ -1670,8 +1722,14 @@ impl Thread {
             UserSlice::new(UserPtr::from_addr(read_start as usize), read_len).writer(),
             self,
         );
+        #[cfg(CONFIG_MILLET)]
+        let mut millet_wait_tx = None;
         let (in_pool, has_transaction, thread_todo, use_proc_queue) = {
             let inner = self.inner.lock();
+            #[cfg(CONFIG_MILLET)]
+            if let Some(ref tx) = inner.current_transaction {
+                millet_wait_tx = Some((tx.to.clone(), tx.flags.is_oneway(), tx.code));
+            }
             (
                 inner.is_looper(),
                 inner.current_transaction.is_some(),
@@ -1679,6 +1737,19 @@ impl Thread {
                 inner.should_use_process_work_queue(),
             )
         };
+        #[cfg(CONFIG_MILLET)]
+        if let Some((to_proc, oneway, code)) = millet_wait_tx {
+            // SAFETY: Both tasks are owned by live `Arc<Process>` references.
+            unsafe {
+                bindings::millet_binder_notify_wait4(
+                    to_proc.task.as_ptr(),
+                    self.process.task.as_ptr(),
+                    self.id,
+                    oneway,
+                    code,
+                );
+            }
+        }
 
         crate::trace::trace_wait_for_work(use_proc_queue, has_transaction, thread_todo);
 

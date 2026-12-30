@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config MILLET
+	bool "Millet frozen-app wakeup monitor (Netlink)"
+	depends on NET && CGROUPS && EVENT_TRACING && NETFILTER
+	help
+	  Lightweight, PREEMPT_RT-safe Netlink monitor (NETLINK_MILLET=31)
+	  notifying userspace freezer daemons when frozen applications receive
+	  Binder IPC (C Binder or Rust Binder), termination signals, or
+	  incoming TCP packets.

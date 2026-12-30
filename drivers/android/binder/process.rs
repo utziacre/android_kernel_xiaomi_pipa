@@ -1212,6 +1212,33 @@ impl Process {
         self.inner.lock().oneway_spam_detection_enabled
     }
 
+    #[cfg(CONFIG_MILLET)]
+    pub(crate) fn has_pending_work(&self) -> bool {
+        let mut all_threads = KVec::new();
+        loop {
+            let inner = self.inner.lock();
+            if !inner.work.is_empty() || inner.outstanding_txns > 0 {
+                return true;
+            }
+            let num_threads = inner.threads.iter().count();
+            if num_threads == 0 {
+                return false;
+            }
+            if all_threads.capacity() < num_threads {
+                drop(inner);
+                if all_threads.reserve(num_threads, GFP_KERNEL).is_err() {
+                    return false;
+                }
+                continue;
+            }
+            for thread in inner.threads.values() {
+                let _ = all_threads.push(thread.clone(), GFP_ATOMIC);
+            }
+            break;
+        }
+        all_threads.iter().any(|t| t.has_pending_work())
+    }
+
     fn get_node_debug_info(&self, data: UserSlice) -> Result {
         let (mut reader, mut writer) = data.reader_writer();
 

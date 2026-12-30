@@ -46,8 +46,7 @@ static int lz4_setup_params(struct zcomp_params *params)
 	if (!dict_stream)
 		return -ENOMEM;
 
-	ret = LZ4_loadDict(dict_stream,
-			   params->dict, params->dict_sz);
+	ret = LZ4_loadDictSlow(dict_stream, params->dict, params->dict_sz);
 	if (ret != params->dict_sz) {
 		kfree(dict_stream);
 		return -EINVAL;
@@ -77,11 +76,12 @@ static int lz4_create(struct zcomp_params *params, struct zcomp_ctx *ctx)
 	zctx = kzalloc_obj(*zctx);
 	if (!zctx)
 		return -ENOMEM;
-
 	ctx->context = zctx;
 	if (params->dict_sz == 0) {
 		zctx->mem = vmalloc(LZ4_MEM_COMPRESS);
 		if (!zctx->mem)
+			goto error;
+		if (!LZ4_initStream(zctx->mem, LZ4_MEM_COMPRESS))
 			goto error;
 	} else {
 		zctx->dstrm = kzalloc_obj(*zctx->dstrm);
@@ -91,8 +91,9 @@ static int lz4_create(struct zcomp_params *params, struct zcomp_ctx *ctx)
 		zctx->cstrm = kzalloc_obj(*zctx->cstrm);
 		if (!zctx->cstrm)
 			goto error;
+		if (!LZ4_initStream(zctx->cstrm, sizeof(*zctx->cstrm)))
+			goto error;
 	}
-
 	return 0;
 
 error:
@@ -107,12 +108,11 @@ static int lz4_compress(struct zcomp_params *params, struct zcomp_ctx *ctx,
 	int ret;
 
 	if (!zctx->cstrm) {
-		ret = LZ4_compress_fast(req->src, req->dst, req->src_len,
-					req->dst_len, params->level,
-					zctx->mem);
+		ret = LZ4_compress_fast_extState_fastReset(zctx->mem,
+					req->src, req->dst, req->src_len,
+					req->dst_len, params->level);
 	} else {
-		/* Cstrm needs to be reset */
-		memcpy(zctx->cstrm, params->drv_data, sizeof(*zctx->cstrm));
+		LZ4_attach_dictionary(zctx->cstrm, params->drv_data);
 		ret = LZ4_compress_fast_continue(zctx->cstrm, req->src,
 						 req->dst, req->src_len,
 						 req->dst_len, params->level);

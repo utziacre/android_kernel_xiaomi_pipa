@@ -3,9 +3,9 @@
 
 /*
  * lz4defs.h -- common and architecture specific defines for the kernel usage
-
+ *
  * LZ4 - Fast LZ compression algorithm
- * Copyright (C) 2011-2016, Yann Collet.
+ * Copyright (C) 2011-2026, Yann Collet.
  * BSD 2-Clause License (http://www.opensource.org/licenses/bsd-license.php)
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions are
@@ -33,6 +33,7 @@
  *
  *	Changed for kernel usage by:
  *	Sven Schmidt <4sschmid@informatik.uni-hamburg.de>
+ *	Updated to LZ4 v1.12.0 core routines.
  */
 
 #include <linux/unaligned.h>
@@ -48,12 +49,18 @@
  **************************************/
 #include <linux/types.h>
 
-typedef	uint8_t BYTE;
+typedef unsigned char BYTE;
 typedef uint16_t U16;
 typedef uint32_t U32;
-typedef	int32_t S32;
+typedef int32_t S32;
 typedef uint64_t U64;
 typedef uintptr_t uptrval;
+
+#if defined(__x86_64__)
+typedef U64 reg_t;
+#else
+typedef size_t reg_t;
+#endif
 
 /*-************************************
  *	Architecture specifics
@@ -70,6 +77,32 @@ typedef uintptr_t uptrval;
 #define LZ4_LITTLE_ENDIAN 0
 #endif
 
+#ifndef LZ4_FAST_DEC_LOOP
+#if defined(__i386__) || defined(__x86_64__) || defined(__aarch64__) || \
+	defined(__PPC64__) || \
+	(defined(__riscv) && (__riscv_xlen == 64) && defined(__riscv_misaligned_fast))
+#define LZ4_FAST_DEC_LOOP 1
+#else
+#define LZ4_FAST_DEC_LOOP 0
+#endif
+#endif
+
+#if LZ4_FAST_DEC_LOOP
+#ifndef LZ4_WILDCOPY64
+#if defined(__aarch64__) || defined(__x86_64__) || defined(__PPC64__)
+#define LZ4_WILDCOPY64 1
+#else
+#define LZ4_WILDCOPY64 0
+#endif
+#endif
+#endif
+
+#if defined(__PPC64__) && defined(__LITTLE_ENDIAN__) && defined(__GNUC__) && !defined(__clang__)
+#define LZ4_FORCE_O2 __attribute__((optimize("O2")))
+#else
+#define LZ4_FORCE_O2
+#endif
+
 /*-************************************
  *	Constants
  **************************************/
@@ -83,18 +116,20 @@ typedef uintptr_t uptrval;
  * without overflowing output buffer
  */
 #define MATCH_SAFEGUARD_DISTANCE  ((2 * WILDCOPYLENGTH) - MINMATCH)
+#define FASTLOOP_SAFE_DISTANCE 64
 
 /* Increase this value ==> compression run slower on incompressible data */
 #define LZ4_SKIPTRIGGER 6
 
-#define HASH_UNIT sizeof(size_t)
+#define HASH_UNIT sizeof(reg_t)
 
 #define KB (1 << 10)
 #define MB (1 << 20)
 #define GB (1U << 30)
 
+#define LZ4_DISTANCE_ABSOLUTE_MAX 65535
 #define MAX_DISTANCE LZ4_DISTANCE_MAX
-#define STEPSIZE sizeof(size_t)
+#define STEPSIZE sizeof(reg_t)
 
 #define ML_BITS	4
 #define ML_MASK	((1U << ML_BITS) - 1)
@@ -114,9 +149,9 @@ static FORCE_INLINE U32 LZ4_read32(const void *ptr)
 	return get_unaligned((const U32 *)ptr);
 }
 
-static FORCE_INLINE size_t LZ4_read_ARCH(const void *ptr)
+static FORCE_INLINE reg_t LZ4_read_ARCH(const void *ptr)
 {
-	return get_unaligned((const size_t *)ptr);
+	return get_unaligned((const reg_t *)ptr);
 }
 
 static FORCE_INLINE void LZ4_write16(void *memPtr, U16 value)
@@ -136,7 +171,7 @@ static FORCE_INLINE U16 LZ4_readLE16(const void *memPtr)
 
 static FORCE_INLINE void LZ4_writeLE16(void *memPtr, U16 value)
 {
-	return put_unaligned_le16(value, memPtr);
+	put_unaligned_le16(value, memPtr);
 }
 
 /*
@@ -149,6 +184,7 @@ static FORCE_INLINE void LZ4_writeLE16(void *memPtr, U16 value)
  */
 #define LZ4_memcpy(dst, src, size) __builtin_memcpy(dst, src, size)
 #define LZ4_memmove(dst, src, size) __builtin_memmove(dst, src, size)
+#define MEM_INIT(p, v, s) memset((p), (v), (s))
 
 static FORCE_INLINE void LZ4_copy8(void *dst, const void *src)
 {
@@ -165,11 +201,23 @@ static FORCE_INLINE void LZ4_copy8(void *dst, const void *src)
 #endif
 }
 
+static FORCE_INLINE void LZ4_copy16(void *dst, const void *src)
+{
+	LZ4_memcpy(dst, src, 16);
+}
+
+static FORCE_INLINE void LZ4_copy18(BYTE *dst, const BYTE *src)
+{
+	LZ4_memcpy(dst, src, 8);
+	LZ4_memcpy(dst + 8, src + 8, 8);
+	LZ4_memcpy(dst + 16, src + 16, 2);
+}
+
 /*
  * customized variant of memcpy,
- * which can overwrite up to 7 bytes beyond dstEnd
+ * which can overwrite up to 8 bytes beyond dstEnd
  */
-static FORCE_INLINE void LZ4_wildCopy(void *dstPtr,
+static FORCE_INLINE void LZ4_wildCopy8(void *dstPtr,
 	const void *srcPtr, void *dstEnd)
 {
 	BYTE *d = (BYTE *)dstPtr;
@@ -183,7 +231,73 @@ static FORCE_INLINE void LZ4_wildCopy(void *dstPtr,
 	} while (d < e);
 }
 
-static FORCE_INLINE unsigned int LZ4_NbCommonBytes(register size_t val)
+static FORCE_INLINE void LZ4_wildCopy(void *dstPtr,
+	const void *srcPtr, void *dstEnd)
+{
+	LZ4_wildCopy8(dstPtr, srcPtr, dstEnd);
+}
+
+#if LZ4_FAST_DEC_LOOP
+static FORCE_INLINE void LZ4_wildCopy16(void *dstPtr,
+	const void *srcPtr, void *dstEnd)
+{
+	BYTE *d = (BYTE *)dstPtr;
+	const BYTE *s = (const BYTE *)srcPtr;
+	BYTE *const e = (BYTE *)dstEnd;
+
+	do {
+		LZ4_copy16(d, s);
+		d += 16;
+		s += 16;
+	} while (d < e);
+}
+
+/*
+ * customized variant of memcpy, which can overwrite up to 32 bytes beyond dstEnd.
+ * Copies two times 16 bytes (instead of one time 32 bytes) to stay compatible
+ * with offsets >= 16.
+ */
+static FORCE_INLINE void LZ4_wildCopy32(void *dstPtr,
+	const void *srcPtr, void *dstEnd)
+{
+	BYTE *d = (BYTE *)dstPtr;
+	const BYTE *s = (const BYTE *)srcPtr;
+	BYTE *const e = (BYTE *)dstEnd;
+
+	do {
+		LZ4_copy16(d, s);
+		LZ4_copy16(d + 16, s + 16);
+		d += 32;
+		s += 32;
+	} while (d < e);
+}
+
+#if LZ4_WILDCOPY64
+/*
+ * customized variant of memcpy, which can overwrite up to 64 bytes beyond dstEnd.
+ * Uses four 16-byte copies so compilers with -mgeneral-regs-only on arm64
+ * always inline ldp/stp pairs instead of emitting out-of-line memcpy calls.
+ */
+static FORCE_INLINE void LZ4_wildCopy64(void *dstPtr,
+	const void *srcPtr, void *dstEnd)
+{
+	BYTE *d = (BYTE *)dstPtr;
+	const BYTE *s = (const BYTE *)srcPtr;
+	BYTE *const e = (BYTE *)dstEnd;
+
+	do {
+		LZ4_copy16(d, s);
+		LZ4_copy16(d + 16, s + 16);
+		LZ4_copy16(d + 32, s + 32);
+		LZ4_copy16(d + 48, s + 48);
+		d += 64;
+		s += 64;
+	} while (d < e);
+}
+#endif /* LZ4_WILDCOPY64 */
+#endif /* LZ4_FAST_DEC_LOOP */
+
+static FORCE_INLINE unsigned int LZ4_NbCommonBytes(reg_t val)
 {
 #if LZ4_LITTLE_ENDIAN
 	return __ffs(val) >> 3;
@@ -199,18 +313,26 @@ static FORCE_INLINE unsigned int LZ4_count(
 {
 	const BYTE *const pStart = pIn;
 
-	while (likely(pIn < pInLimit - (STEPSIZE - 1))) {
-		size_t const diff = LZ4_read_ARCH(pMatch) ^ LZ4_read_ARCH(pIn);
+	if (likely(pIn < pInLimit - (STEPSIZE - 1))) {
+		reg_t const diff = LZ4_read_ARCH(pMatch) ^ LZ4_read_ARCH(pIn);
 
 		if (!diff) {
 			pIn += STEPSIZE;
 			pMatch += STEPSIZE;
-			continue;
+		} else {
+			return LZ4_NbCommonBytes(diff);
 		}
+	}
 
-		pIn += LZ4_NbCommonBytes(diff);
+	while (likely(pIn < pInLimit - (STEPSIZE - 1))) {
+		reg_t const diff = LZ4_read_ARCH(pMatch) ^ LZ4_read_ARCH(pIn);
 
-		return (unsigned int)(pIn - pStart);
+		if (diff) {
+			pIn += LZ4_NbCommonBytes(diff);
+			return (unsigned int)(pIn - pStart);
+		}
+		pIn += STEPSIZE;
+		pMatch += STEPSIZE;
 	}
 
 #if LZ4_ARCH64
@@ -233,14 +355,20 @@ static FORCE_INLINE unsigned int LZ4_count(
 	return (unsigned int)(pIn - pStart);
 }
 
-typedef enum { noLimit = 0, limitedOutput = 1 } limitedOutput_directive;
-typedef enum { byPtr, byU32, byU16 } tableType_t;
+typedef enum {
+	noLimit = 0,
+	notLimited = 0,
+	limitedOutput = 1,
+	fillOutput = 2
+} limitedOutput_directive;
+typedef enum { clearedTable = 0, byPtr, byU32, byU16 } tableType_t;
 
-typedef enum { noDict = 0, withPrefix64k, usingExtDict } dict_directive;
-typedef enum { noDictIssue = 0, dictSmall } dictIssue_directive;
+typedef enum { noDict = 0, withPrefix64k, usingExtDict, usingDictCtx } dict_directive;
+typedef enum { noDictIssue = 0, dictSmall, clampedTable } dictIssue_directive;
 
 typedef enum { endOnOutputSize = 0, endOnInputSize = 1 } endCondition_directive;
 typedef enum { decode_full_block = 0, partial_decode = 1 } earlyEnd_directive;
+typedef enum { complete_input = 0, incomplete_input = 1 } inputEnd_directive;
 
 #define LZ4_STATIC_ASSERT(c)	BUILD_BUG_ON(!(c))
 

@@ -64,6 +64,7 @@
 	: (isize) + ((isize)/255) + 16)
 
 #define LZ4_ACCELERATION_DEFAULT 1
+#define LZ4_ACCELERATION_MAX	65537
 #define LZ4_HASHLOG	 (LZ4_MEMORY_USAGE-2)
 #define LZ4_HASHTABLESIZE (1 << LZ4_MEMORY_USAGE)
 #define LZ4_HASH_SIZE_U32 (1 << LZ4_HASHLOG)
@@ -95,14 +96,15 @@
 /*
  * LZ4_stream_t - information structure to track an LZ4 stream.
  */
-typedef struct {
+typedef struct LZ4_stream_t_internal LZ4_stream_t_internal;
+struct LZ4_stream_t_internal {
 	uint32_t hashTable[LZ4_HASH_SIZE_U32];
-	uint32_t currentOffset;
-	uint32_t initCheck;
 	const uint8_t *dictionary;
-	uint8_t *bufferStart;
+	const LZ4_stream_t_internal *dictCtx;
+	uint32_t currentOffset;
+	uint32_t tableType;
 	uint32_t dictSize;
-} LZ4_stream_t_internal;
+};
 typedef union {
 	unsigned long long table[LZ4_STREAMSIZE_U64];
 	LZ4_stream_t_internal internal_donotuse;
@@ -141,8 +143,8 @@ typedef union {
  */
 typedef struct {
 	const uint8_t *externalDict;
-	size_t extDictSize;
 	const uint8_t *prefixEnd;
+	size_t extDictSize;
 	size_t prefixSize;
 } LZ4_streamDecode_t_internal;
 typedef union {
@@ -220,6 +222,41 @@ int LZ4_compress_default(const char *source, char *dest, int inputSize,
  */
 int LZ4_compress_fast(const char *source, char *dest, int inputSize,
 	int maxOutputSize, int acceleration, void *wrkmem);
+
+/**
+ * LZ4_initStream() - Initialize an allocated 'LZ4_stream_t' buffer
+ * @buffer: pointer to the state buffer
+ * @size: size of @buffer in bytes (must be >= sizeof(LZ4_stream_t))
+ *
+ * Initializes @buffer once before reuse with LZ4_resetStream_fast() or
+ * LZ4_compress_fast_extState_fastReset().
+ *
+ * Return: initialized LZ4_stream_t pointer, or NULL on invalid size/alignment
+ */
+LZ4_stream_t *LZ4_initStream(void *buffer, size_t size);
+
+/**
+ * LZ4_resetStream_fast() - Prepare an initialized LZ4_stream_t for a new stream
+ * @streamPtr: pointer to an already-initialized LZ4_stream_t
+ */
+void LZ4_resetStream_fast(LZ4_stream_t *streamPtr);
+
+/**
+ * LZ4_compress_fast_extState_fastReset() - Fast-reset variant of LZ4_compress_fast()
+ * @state: pointer to an already-initialized LZ4_stream_t state buffer
+ * @source: source address of the original data
+ * @dest: output buffer address of the compressed data
+ * @inputSize: size of the input data
+ * @maxOutputSize: capacity of 'dest'
+ * @acceleration: acceleration factor
+ *
+ * Avoids full hash table zeroing when reusing an initialized state on small
+ * inputs. Only safe if @state was initialized via LZ4_initStream().
+ *
+ * Return: Number of bytes written into buffer 'dest', or 0 on failure
+ */
+int LZ4_compress_fast_extState_fastReset(void *state, const char *source,
+	char *dest, int inputSize, int maxOutputSize, int acceleration);
 
 /**
  * LZ4_compress_destSize() - Compress as much data as possible
@@ -465,6 +502,12 @@ void LZ4_resetStream(LZ4_stream_t *LZ4_stream);
 int LZ4_loadDict(LZ4_stream_t *streamPtr, const char *dictionary,
 	int dictSize);
 
+int LZ4_loadDictSlow(LZ4_stream_t *streamPtr, const char *dictionary,
+	int dictSize);
+
+void LZ4_attach_dictionary(LZ4_stream_t *workingStream,
+	const LZ4_stream_t *dictionaryStream);
+
 /**
  * LZ4_saveDict() - Save static dictionary from LZ4_stream
  * @streamPtr: pointer to the 'LZ4_stream_t' structure
@@ -623,6 +666,10 @@ int LZ4_decompress_safe_usingDict(const char *source, char *dest,
 	int compressedSize, int maxDecompressedSize, const char *dictStart,
 	int dictSize);
 
+int LZ4_decompress_safe_partial_usingDict(const char *source, char *dest,
+	int compressedSize, int targetOutputSize, int maxDecompressedSize,
+	const char *dictStart, int dictSize);
+
 /**
  * LZ4_decompress_fast_usingDict() - Same as LZ4_setStreamDecode()
  *	followed by LZ4_decompress_fast_continue()
@@ -645,7 +692,7 @@ int LZ4_decompress_safe_usingDict(const char *source, char *dest,
 int LZ4_decompress_fast_usingDict(const char *source, char *dest,
 	int originalSize, const char *dictStart, int dictSize);
 
-#define LZ4_DECOMPRESS_INPLACE_MARGIN(compressedSize)          (((compressedSize) >> 8) + 32)
+#define LZ4_DECOMPRESS_INPLACE_MARGIN(compressedSize)          (((compressedSize) >> 8) + 65)
 
 #ifndef LZ4_DISTANCE_MAX	/* history window size; can be user-defined at compile time */
 #define LZ4_DISTANCE_MAX 65535	/* set to maximum value by default */

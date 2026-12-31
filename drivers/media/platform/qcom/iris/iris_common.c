@@ -191,10 +191,11 @@ static void iris_kill_session(struct iris_inst *inst)
 {
 	const struct iris_hfi_session_ops *hfi_ops = inst->hfi_session_ops;
 
-	if (!inst->session_id)
+	if (!inst->session_id || !inst->session_opened)
 		return;
 
 	hfi_ops->session_close(inst);
+	inst->session_opened = false;
 	iris_inst_change_state(inst, IRIS_INST_ERROR);
 }
 

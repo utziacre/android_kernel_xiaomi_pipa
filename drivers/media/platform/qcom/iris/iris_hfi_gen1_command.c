@@ -166,7 +166,14 @@ static int iris_hfi_gen1_session_open(struct iris_inst *inst)
 	if (ret)
 		return ret;
 
-	return iris_wait_for_session_response(inst, false);
+	ret = iris_wait_for_session_response(inst, false);
+	if (ret)
+		return ret;
+
+	if (inst->state == IRIS_INST_ERROR)
+		return -EINVAL;
+
+	return 0;
 }
 
 static void iris_hfi_gen1_packet_session_cmd(struct iris_inst *inst,

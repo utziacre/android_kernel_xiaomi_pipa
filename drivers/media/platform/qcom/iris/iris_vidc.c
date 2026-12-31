@@ -252,12 +252,13 @@ static void iris_session_close(struct iris_inst *inst)
 	bool wait_for_response = true;
 	int ret;
 
-	if (inst->state == IRIS_INST_DEINIT)
+	if (inst->state == IRIS_INST_DEINIT || !inst->session_opened)
 		return;
 
 	reinit_completion(&inst->completion);
 
 	ret = hfi_ops->session_close(inst);
+	inst->session_opened = false;
 	if (ret)
 		wait_for_response = false;
 

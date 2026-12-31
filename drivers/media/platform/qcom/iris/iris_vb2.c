@@ -139,6 +139,7 @@ int iris_vb2_queue_setup(struct vb2_queue *q,
 			dev_err(core->dev, "session open failed\n");
 			goto unlock;
 		}
+		inst->session_opened = true;
 
 		ret = iris_inst_change_state(inst, IRIS_INST_INIT);
 		if (ret)

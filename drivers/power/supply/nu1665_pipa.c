@@ -272,7 +272,7 @@ static int nu1665_set_reverse_chg_locked(struct nu1665_pipa *chip, bool enable,
 
 		chip->reverse_mode = true;
 		pm_stay_awake(chip->dev);
-		mod_delayed_work(system_wq, &chip->dping_timeout_work,
+		mod_delayed_work(system_freezable_wq, &chip->dping_timeout_work,
 				 msecs_to_jiffies(NU1665_DPING_TIMEOUT_MS));
 		return 0;
 	}
@@ -367,7 +367,7 @@ static void nu1665_poll_work(struct work_struct *work)
 
 	if (chip->reverse_mode) {
 		next_ms = (chip->reverse_pen_soc == 0xff) ? 500 : 10000;
-		queue_delayed_work(system_wq, &chip->poll_work,
+		queue_delayed_work(system_freezable_wq, &chip->poll_work,
 				   msecs_to_jiffies(next_ms));
 	}
 
@@ -439,7 +439,9 @@ static irqreturn_t nu1665_hall_irq(int irq, void *data)
 {
 	struct nu1665_pipa *chip = data;
 
-	mod_delayed_work(system_wq, &chip->hall_work, msecs_to_jiffies(50));
+	pm_wakeup_event(chip->dev, 500);
+	mod_delayed_work(system_freezable_wq, &chip->hall_work,
+			 msecs_to_jiffies(50));
 	return IRQ_HANDLED;
 }
 
@@ -474,7 +476,7 @@ static irqreturn_t nu1665_rx_irq(int irq, void *data)
 	dev_dbg(chip->dev, "RX1665 IRQ flags=0x%08x\n", flags);
 
 	if (flags & RTX_INT_EPT) {
-		mod_delayed_work(system_wq, &chip->dping_timeout_work,
+		mod_delayed_work(system_freezable_wq, &chip->dping_timeout_work,
 				 msecs_to_jiffies(NU1665_DPING_TIMEOUT_MS));
 		if (!nu1665_tx_info_update(chip))
 			dev_info(chip->dev, "pen TX EPT code=0x%02x\n",
@@ -489,7 +491,8 @@ static irqreturn_t nu1665_rx_irq(int irq, void *data)
 
 	if (flags & RTX_INT_START_DPING) {
 		if (!delayed_work_pending(&chip->no_rx_timeout_work))
-			queue_delayed_work(system_wq, &chip->no_rx_timeout_work,
+			queue_delayed_work(system_freezable_wq,
+					   &chip->no_rx_timeout_work,
 					   msecs_to_jiffies(NU1665_NO_RX_TIMEOUT_MS));
 	}
 
@@ -501,7 +504,8 @@ static irqreturn_t nu1665_rx_irq(int irq, void *data)
 		chip->reverse_chg_state = REVERSE_STATE_TRANSFER;
 		if (!nu1665_tx_info_update(chip))
 			nu1665_parse_soc_locked(chip);
-		mod_delayed_work(system_wq, &chip->poll_work, msecs_to_jiffies(200));
+		mod_delayed_work(system_freezable_wq, &chip->poll_work,
+				 msecs_to_jiffies(200));
 		notify = true;
 	}
 
@@ -764,6 +768,9 @@ static int nu1665_pipa_probe(struct i2c_client *client)
 	chip->rx_irq = gpiod_to_irq(chip->rx_irq_gpio);
 	if (chip->rx_irq < 0)
 		return chip->rx_irq;
+	i2c_set_clientdata(client, chip);
+	device_init_wakeup(dev, true);
+
 	ret = devm_request_threaded_irq(dev, chip->rx_irq, NULL, nu1665_rx_irq,
 					IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
 					"nu1665-rx-irq", chip);
@@ -792,14 +799,12 @@ static int nu1665_pipa_probe(struct i2c_client *client)
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to request hall4 irq\n");
 
-	device_init_wakeup(dev, true);
 	enable_irq_wake(chip->hall3_irq);
 	enable_irq_wake(chip->hall4_irq);
-	i2c_set_clientdata(client, chip);
 
 	/* Start reverse charging immediately if stylus is already attached at boot */
 	if (chip->hall3_online || chip->hall4_online)
-		queue_delayed_work(system_wq, &chip->hall_work,
+		queue_delayed_work(system_freezable_wq, &chip->hall_work,
 				   msecs_to_jiffies(1000));
 
 	dev_info(dev, "RX1665 stylus wireless charger ready (hall3=%d hall4=%d)\n",

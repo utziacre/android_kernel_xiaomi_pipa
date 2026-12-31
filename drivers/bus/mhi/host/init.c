@@ -289,6 +289,19 @@ static void mhi_deinit_dev_ctxt(struct mhi_controller *mhi_cntrl)
 			  mhi_cntrl->total_ev_rings, mhi_ctxt->er_ctxt,
 			  mhi_ctxt->er_ctxt_addr);
 
+	for (i = 0; i < mhi_cntrl->max_chan; i++) {
+		struct mhi_chan *mhi_chan = &mhi_cntrl->mhi_chan[i];
+
+		if (mhi_chan->offload_ch)
+			continue;
+
+		write_lock_irq(&mhi_chan->lock);
+		mhi_chan->ch_state = MHI_CH_STATE_DISABLED;
+		mhi_chan->tre_ring.db_addr = NULL;
+		mhi_chan->tre_ring.ctxt_wp = NULL;
+		write_unlock_irq(&mhi_chan->lock);
+	}
+
 	dma_free_coherent(mhi_cntrl->cntrl_dev, sizeof(*mhi_ctxt->chan_ctxt) *
 			  mhi_cntrl->max_chan, mhi_ctxt->chan_ctxt,
 			  mhi_ctxt->chan_ctxt_addr);
@@ -455,6 +468,19 @@ error_alloc_er:
 			  mhi_ctxt->er_ctxt_addr);
 
 error_alloc_er_ctxt:
+	for (i = 0; i < mhi_cntrl->max_chan; i++) {
+		struct mhi_chan *mhi_chan = &mhi_cntrl->mhi_chan[i];
+
+		if (mhi_chan->offload_ch)
+			continue;
+
+		write_lock_irq(&mhi_chan->lock);
+		mhi_chan->ch_state = MHI_CH_STATE_DISABLED;
+		mhi_chan->tre_ring.db_addr = NULL;
+		mhi_chan->tre_ring.ctxt_wp = NULL;
+		write_unlock_irq(&mhi_chan->lock);
+	}
+
 	dma_free_coherent(mhi_cntrl->cntrl_dev, sizeof(*mhi_ctxt->chan_ctxt) *
 			  mhi_cntrl->max_chan, mhi_ctxt->chan_ctxt,
 			  mhi_ctxt->chan_ctxt_addr);
@@ -611,7 +637,13 @@ void mhi_deinit_chan_ctxt(struct mhi_controller *mhi_cntrl,
 	struct mhi_ring *buf_ring;
 	struct mhi_ring *tre_ring;
 	struct mhi_chan_ctxt *chan_ctxt;
+	void *tre_pre_aligned, *buf_base;
+	size_t tre_alloc_size;
+	dma_addr_t tre_dma_handle;
 	u32 tmp;
+
+	if (!mhi_cntrl->mhi_ctxt)
+		return;
 
 	buf_ring = &mhi_chan->buf_ring;
 	tre_ring = &mhi_chan->tre_ring;
@@ -620,12 +652,23 @@ void mhi_deinit_chan_ctxt(struct mhi_controller *mhi_cntrl,
 	if (!chan_ctxt->rbase) /* Already uninitialized */
 		return;
 
-	dma_free_coherent(mhi_cntrl->cntrl_dev, tre_ring->alloc_size,
-			  tre_ring->pre_aligned, tre_ring->dma_handle);
-	vfree(buf_ring->base);
+	write_lock_irq(&mhi_chan->lock);
+	mhi_chan->ch_state = MHI_CH_STATE_DISABLED;
+	tre_pre_aligned = tre_ring->pre_aligned;
+	tre_alloc_size = tre_ring->alloc_size;
+	tre_dma_handle = tre_ring->dma_handle;
+	buf_base = buf_ring->base;
 
-	buf_ring->base = tre_ring->base = NULL;
+	buf_ring->base = buf_ring->wp = buf_ring->rp = NULL;
+	tre_ring->base = tre_ring->wp = tre_ring->rp = NULL;
 	tre_ring->ctxt_wp = NULL;
+	tre_ring->pre_aligned = NULL;
+	write_unlock_irq(&mhi_chan->lock);
+
+	dma_free_coherent(mhi_cntrl->cntrl_dev, tre_alloc_size,
+			  tre_pre_aligned, tre_dma_handle);
+	vfree(buf_base);
+
 	chan_ctxt->rbase = 0;
 	chan_ctxt->rlen = 0;
 	chan_ctxt->rp = 0;

@@ -1127,8 +1127,11 @@ static int mhi_queue(struct mhi_device *mhi_dev, struct mhi_buf_info *buf_info,
 	unsigned long flags;
 	int ret;
 
-	if (unlikely(MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state)))
+	if (unlikely(MHI_EVENT_ACCESS_INVALID(mhi_cntrl->pm_state)))
 		return -EIO;
+
+	if (unlikely(!tre_ring->base || !mhi_chan->buf_ring.base))
+		return -ENODEV;
 
 	ret = mhi_is_ring_full(mhi_cntrl, tre_ring);
 	if (unlikely(ret))
@@ -1188,7 +1191,10 @@ int mhi_gen_tre(struct mhi_controller *mhi_cntrl, struct mhi_chan *mhi_chan,
 	/* Protect accesses for reading and incrementing WP */
 	write_lock_bh(&mhi_chan->lock);
 
-	if (mhi_chan->ch_state != MHI_CH_STATE_ENABLED) {
+	if (mhi_chan->ch_state != MHI_CH_STATE_ENABLED ||
+	    MHI_EVENT_ACCESS_INVALID(mhi_cntrl->pm_state) ||
+	    !mhi_chan->buf_ring.base || !mhi_chan->tre_ring.base ||
+	    !mhi_chan->buf_ring.wp || !mhi_chan->tre_ring.wp) {
 		ret = -ENODEV;
 		goto out;
 	}

@@ -3,6 +3,7 @@
 #include <linux/aperture.h>
 #include <linux/clk.h>
 #include <linux/minmax.h>
+#include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_clk.h>
 #include <linux/of_reserved_mem.h>
@@ -937,7 +938,8 @@ static int simpledrm_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	drm_client_setup(dev, sdev->sysfb.fb_format);
+	if (!of_machine_is_compatible("xiaomi,pipa"))
+		drm_client_setup(dev, sdev->sysfb.fb_format);
 
 	return 0;
 }

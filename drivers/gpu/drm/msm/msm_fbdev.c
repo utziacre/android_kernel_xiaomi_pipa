@@ -5,6 +5,9 @@
  */
 
 #include <linux/fb.h>
+#include <linux/io.h>
+#include <linux/of.h>
+#include <linux/of_address.h>
 
 #include <drm/drm_drv.h>
 #include <drm/drm_crtc_helper.h>
@@ -84,6 +87,96 @@ static int msm_fbdev_fb_dirty(struct drm_fb_helper *helper,
 static const struct drm_fb_helper_funcs msm_fbdev_helper_funcs = {
 	.fb_dirty = msm_fbdev_fb_dirty,
 };
+
+static void msm_fbdev_copy_boot_splash(struct drm_device *dev,
+				       void *dst_vaddr, u64 dst_size,
+				       u32 dst_width, u32 dst_height,
+				       u32 dst_pitch, u32 dst_bpp)
+{
+	struct device_node *np;
+	struct resource res;
+	const char *fmt = NULL;
+	u32 width = 0, height = 0, src_stride = 0;
+	u32 src_bpp = 0, y;
+	bool swap_rb = false;
+	void *src_vaddr;
+	size_t map_size;
+
+	if (!dst_vaddr || dst_bpp != 32)
+		return;
+
+	np = of_find_compatible_node(NULL, NULL, "simple-framebuffer");
+	if (!np)
+		return;
+
+	if (of_address_to_resource(np, 0, &res) ||
+	    of_property_read_u32(np, "width", &width) ||
+	    of_property_read_u32(np, "height", &height) ||
+	    of_property_read_u32(np, "stride", &src_stride) ||
+	    of_property_read_string(np, "format", &fmt))
+		goto out_put;
+
+	if (!strcmp(fmt, "a8r8g8b8") || !strcmp(fmt, "x8r8g8b8")) {
+		src_bpp = 4;
+	} else if (!strcmp(fmt, "a8b8g8r8") || !strcmp(fmt, "x8b8g8r8")) {
+		src_bpp = 4;
+		swap_rb = true;
+	} else if (!strcmp(fmt, "r8g8b8")) {
+		src_bpp = 3;
+	} else {
+		goto out_put;
+	}
+
+	if (!width || !height || width > dst_width || height > dst_height ||
+	    src_stride < width * src_bpp || dst_pitch < width * 4)
+		goto out_put;
+
+	map_size = (size_t)src_stride * height;
+	if (map_size > resource_size(&res) || (u64)dst_pitch * height > dst_size)
+		goto out_put;
+
+	src_vaddr = memremap(res.start, map_size, MEMREMAP_WC);
+	if (!src_vaddr)
+		goto out_put;
+
+	for (y = 0; y < height; y++) {
+		const u8 *src = (const u8 *)src_vaddr + (size_t)y * src_stride;
+		u8 *dst = (u8 *)dst_vaddr + (size_t)y * dst_pitch;
+
+		if (src_bpp == 4 && !swap_rb) {
+			memcpy(dst, src, (size_t)width * 4);
+		} else if (src_bpp == 4) {
+			const u32 *s32 = (const u32 *)src;
+			u32 *d32 = (u32 *)dst;
+			u32 x;
+
+			for (x = 0; x < width; x++) {
+				u32 p = s32[x];
+
+				d32[x] = (p & 0xff00ff00U) |
+					 ((p & 0x00ff0000U) >> 16) |
+					 ((p & 0x000000ffU) << 16);
+			}
+		} else {
+			u32 *d32 = (u32 *)dst;
+			u32 x;
+
+			for (x = 0; x < width; x++) {
+				d32[x] = 0xff000000U |
+					 ((u32)src[x * 3 + 0] << 16) |
+					 ((u32)src[x * 3 + 1] << 8) |
+					 (u32)src[x * 3 + 2];
+			}
+		}
+	}
+
+	memunmap(src_vaddr);
+	drm_info(dev, "preserved %ux%u boot splash from %pa\n",
+		 width, height, &res.start);
+
+out_put:
+	of_node_put(np);
+}
 
 int msm_fbdev_driver_fbdev_probe(struct drm_fb_helper *helper,
 				 struct drm_fb_helper_surface_size *sizes)
@@ -168,6 +261,10 @@ int msm_fbdev_driver_fbdev_probe(struct drm_fb_helper *helper,
 	fbi->screen_size = bo->size;
 	fbi->fix.smem_start = paddr;
 	fbi->fix.smem_len = bo->size;
+
+	msm_fbdev_copy_boot_splash(dev, fbi->screen_buffer, bo->size,
+				   sizes->surface_width, sizes->surface_height,
+				   pitch, sizes->surface_bpp);
 
 	DBG("par=%p, %dx%d", fbi->par, fbi->var.xres, fbi->var.yres);
 	DBG("allocated %dx%d fb", buffer->fb->width, buffer->fb->height);

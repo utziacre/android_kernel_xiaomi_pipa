@@ -126,12 +126,13 @@ static const struct backlight_ops ktz8866_backlight_ops = {
 static void ktz8866_init(struct ktz8866 *ktz)
 {
 	unsigned int val = 0;
+	unsigned int en_bit = ktz->led_on ? BL_EN_BIT : 0;
 
 	if (!of_property_read_u32(ktz->client->dev.of_node, "current-num-sinks", &val))
-		ktz8866_write(ktz, BL_EN, BIT(val) - 1);
+		ktz8866_write(ktz, BL_EN, (BIT(val) - 1) | en_bit);
 	else
 		/* Enable all 6 current sinks if the number of current sinks isn't specified. */
-		ktz8866_write(ktz, BL_EN, BIT(6) - 1);
+		ktz8866_write(ktz, BL_EN, (BIT(6) - 1) | en_bit);
 
 	if (!of_property_read_u32(ktz->client->dev.of_node, "kinetic,current-ramp-delay-ms", &val)) {
 		if (val <= 128)
@@ -152,6 +153,46 @@ static void ktz8866_init(struct ktz8866 *ktz)
 
 	if (of_property_read_bool(ktz->client->dev.of_node, "kinetic,enable-lcd-bias"))
 		ktz8866_write(ktz, LCD_BIAS_CFG1, LCD_BIAS_EN);
+}
+
+static unsigned int ktz8866_read_boot_brightness(struct ktz8866 *ktz)
+{
+	unsigned int bl_en = 0, lsb = 0, msb = 0, hw_brt;
+
+	if (regmap_read(ktz->regmap, BL_EN, &bl_en) || !(bl_en & BL_EN_BIT))
+		return ktz->pipa ? 307 : DEFAULT_BRIGHTNESS;
+
+	ktz->led_on = true;
+
+	if (regmap_read(ktz->regmap, BL_BRT_LSB, &lsb) ||
+	    regmap_read(ktz->regmap, BL_BRT_MSB, &msb))
+		return ktz->pipa ? 307 : DEFAULT_BRIGHTNESS;
+
+	hw_brt = ((msb & 0xff) << 3) | (lsb & 0x7);
+	if (!hw_brt)
+		return ktz->pipa ? 307 : DEFAULT_BRIGHTNESS;
+
+	if (ktz->pipa) {
+		unsigned int i, best_idx = 1;
+		unsigned int best_diff = UINT_MAX;
+
+		for (i = 1; i < ARRAY_SIZE(pipa_bl_level_remap); i++) {
+			unsigned int diff = abs_diff(pipa_bl_level_remap[i], hw_brt);
+
+			if (diff < best_diff) {
+				best_diff = diff;
+				best_idx = i;
+				if (!diff)
+					break;
+			}
+		}
+
+		if (best_idx <= 1700)
+			return max(1U, DIV_ROUND_CLOSEST(best_idx * 2047U, 1700U));
+		return 2048U + DIV_ROUND_CLOSEST((best_idx - 1700U) * 2047U, 2047U - 1700U);
+	}
+
+	return min(hw_brt, (unsigned int)MAX_BRIGHTNESS);
 }
 
 static int ktz8866_probe(struct i2c_client *client)
@@ -185,7 +226,7 @@ static int ktz8866_probe(struct i2c_client *client)
 	memset(&props, 0, sizeof(props));
 	props.type = BACKLIGHT_RAW;
 	props.max_brightness = ktz->pipa ? 4095 : MAX_BRIGHTNESS;
-	props.brightness = ktz->pipa ? 307 : DEFAULT_BRIGHTNESS;
+	props.brightness = ktz8866_read_boot_brightness(ktz);
 	props.scale = BACKLIGHT_SCALE_LINEAR;
 
 	backlight_dev = devm_backlight_device_register(&client->dev,

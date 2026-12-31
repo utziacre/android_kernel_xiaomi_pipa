@@ -3,6 +3,10 @@
  * Copyright (c) 2022-2024 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
+#include <linux/hash.h>
+#include <linux/soc/qcom/llcc-qcom.h>
+#include <linux/soc/qcom/ubwc.h>
+
 #include "iris_hfi_gen1.h"
 #include "iris_hfi_gen1_defines.h"
 #include "iris_instance.h"
@@ -75,6 +79,92 @@ static int iris_hfi_gen1_sys_interframe_powercollapse(struct iris_core *core)
 
 	ret = iris_hfi_queue_cmd_write_locked(core, pkt, pkt->hdr.size);
 	kfree(pkt);
+
+	return ret;
+}
+
+static int iris_hfi_gen1_sys_ubwc_config(struct iris_core *core)
+{
+	const struct qcom_ubwc_cfg_data *ubwc = core->ubwc_cfg;
+	struct hfi_sys_set_property_pkt *pkt;
+	struct hfi_sys_ubwc_config *hfi;
+	u32 packet_size;
+	int ret;
+
+	if (!ubwc || !ubwc->ubwc_enc_version)
+		return 0;
+
+	packet_size = struct_size(pkt, data, 1) + sizeof(*hfi);
+	pkt = kzalloc(packet_size, GFP_KERNEL);
+	if (!pkt)
+		return -ENOMEM;
+
+	hfi = (struct hfi_sys_ubwc_config *)&pkt->data[1];
+
+	pkt->hdr.size = packet_size;
+	pkt->hdr.pkt_type = HFI_CMD_SYS_SET_PROPERTY;
+	pkt->num_properties = 1;
+	pkt->data[0] = HFI_PROPERTY_SYS_UBWC_CONFIG;
+
+	hfi->override_bit_info.max_channel_override = 1;
+	hfi->max_channels = qcom_ubwc_macrotile_mode(ubwc) ? 8 : 4;
+	hfi->override_bit_info.mal_length_override = 1;
+	hfi->mal_length = qcom_ubwc_min_acc_length_64b(ubwc) ? 64 : 32;
+	hfi->override_bit_info.hb_override = 1;
+	hfi->highest_bank_bit = ubwc->highest_bank_bit;
+
+	ret = iris_hfi_queue_cmd_write_locked(core, pkt, pkt->hdr.size);
+	kfree(pkt);
+
+	return ret;
+}
+
+static int iris_hfi_gen1_sys_set_subcaches(struct iris_core *core)
+{
+	struct hfi_cmd_sys_set_resource_pkt *pkt;
+	u32 packet_size;
+	int ret;
+
+	if (!core->llcc_active || !core->llcc_slice || core->llcc_fw_set)
+		return 0;
+
+	packet_size = struct_size(pkt, entries, 1);
+	pkt = kzalloc(packet_size, GFP_KERNEL);
+	if (!pkt)
+		return -ENOMEM;
+
+	pkt->hdr.size = packet_size;
+	pkt->hdr.pkt_type = HFI_CMD_SYS_SET_RESOURCE;
+	pkt->resource_handle = hash32_ptr(core->llcc_slice);
+	pkt->resource_type = HFI_RESOURCE_SYSCACHE;
+	pkt->num_entries = 1;
+	pkt->entries[0].size = llcc_get_slice_size(core->llcc_slice);
+	pkt->entries[0].sc_id = llcc_get_slice_id(core->llcc_slice);
+
+	ret = iris_hfi_queue_cmd_write_locked(core, pkt, pkt->hdr.size);
+	kfree(pkt);
+
+	if (!ret)
+		core->llcc_fw_set = true;
+
+	return ret;
+}
+
+static int iris_hfi_gen1_sys_release_subcaches(struct iris_core *core)
+{
+	struct hfi_cmd_sys_release_resource_pkt pkt = { };
+	int ret;
+
+	if (!core->llcc_fw_set || !core->llcc_slice)
+		return 0;
+
+	pkt.hdr.size = sizeof(pkt);
+	pkt.hdr.pkt_type = HFI_CMD_SYS_RELEASE_RESOURCE;
+	pkt.resource_type = HFI_RESOURCE_SYSCACHE;
+	pkt.resource_handle = hash32_ptr(core->llcc_slice);
+
+	ret = iris_hfi_queue_cmd_write_locked(core, &pkt, pkt.hdr.size);
+	core->llcc_fw_set = false;
 
 	return ret;
 }
@@ -854,8 +944,12 @@ static int iris_hfi_gen1_set_raw_format(struct iris_inst *inst, u32 plane)
 	} else {
 		pixelformat = inst->fmt_src->fmt.pix_mp.pixelformat;
 		fmt.buffer_type = HFI_BUFFER_INPUT;
-		fmt.format = pixelformat == V4L2_PIX_FMT_NV12 ?
-			HFI_COLOR_FORMAT_NV12 : HFI_COLOR_FORMAT_NV12_UBWC;
+		if (pixelformat == V4L2_PIX_FMT_NV21)
+			fmt.format = HFI_COLOR_FORMAT_NV21;
+		else if (pixelformat == V4L2_PIX_FMT_NV12)
+			fmt.format = HFI_COLOR_FORMAT_NV12;
+		else
+			fmt.format = HFI_COLOR_FORMAT_NV12_UBWC;
 		ret = hfi_gen1_set_property(inst, ptype, &fmt, sizeof(fmt));
 	}
 
@@ -1150,6 +1244,9 @@ static const struct iris_hfi_sys_ops iris_hfi_gen1_sys_ops = {
 	.sys_init = iris_hfi_gen1_sys_init,
 	.sys_image_version = iris_hfi_gen1_sys_image_version,
 	.sys_interframe_powercollapse = iris_hfi_gen1_sys_interframe_powercollapse,
+	.sys_ubwc_config = iris_hfi_gen1_sys_ubwc_config,
+	.sys_set_subcaches = iris_hfi_gen1_sys_set_subcaches,
+	.sys_release_subcaches = iris_hfi_gen1_sys_release_subcaches,
 	.sys_pc_prep = iris_hfi_gen1_sys_pc_prep,
 
 	.sys_hfi_response_handler = iris_hfi_gen1_response_handler,

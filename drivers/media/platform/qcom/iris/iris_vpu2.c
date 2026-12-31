@@ -5,6 +5,7 @@
 
 #include <linux/bits.h>
 #include <linux/iopoll.h>
+#include <linux/limits.h>
 #include <linux/reset.h>
 
 #include "iris_instance.h"
@@ -12,13 +13,28 @@
 
 #include "iris_vpu_register_defines.h"
 
+#define IRIS_VPU2_TURBO_FRAMES		16
+#define IRIS_VPU2_FW_CYCLES_PER_FPS	326389ULL
+#define IRIS_VPU2_FW_VPP_CYCLES_PER_FPS	44156ULL
+
 static u64 iris_vpu2_calc_freq(struct iris_inst *inst, size_t data_size)
 {
 	struct platform_inst_caps *caps = inst->core->iris_platform_data->inst_caps;
 	struct v4l2_format *inp_f = inst->fmt_src;
 	u32 mbs_per_second, mbpf, height, width;
-	unsigned long vpp_freq, vsp_freq;
-	u32 fps = inst->frame_rate;
+	u64 vpp_freq, vsp_freq, fw_freq;
+	u32 fps;
+
+	/*
+	 * Match 4.19 DCVS_FTB_WINDOW=16 startup turbo so short clips and
+	 * thumbnails ramp quickly, then return to normal DCVS scaling.
+	 */
+	if (inst->queued_input_count < IRIS_VPU2_TURBO_FRAMES)
+		return ULONG_MAX;
+
+	fps = max(inst->operating_rate, inst->frame_rate);
+	if (!fps)
+		fps = DEFAULT_FPS;
 
 	width = max(inp_f->fmt.pix_mp.width, inst->crop.width);
 	height = max(inp_f->fmt.pix_mp.height, inst->crop.height);
@@ -26,16 +42,21 @@ static u64 iris_vpu2_calc_freq(struct iris_inst *inst, size_t data_size)
 	mbpf = NUM_MBS_PER_FRAME(height, width);
 	mbs_per_second = mbpf * fps;
 
-	vpp_freq = mbs_per_second * caps->mb_cycles_vpp;
-
+	vpp_freq = (u64)mbs_per_second * caps->mb_cycles_vpp;
+	vpp_freq += (u64)fps * IRIS_VPU2_FW_VPP_CYCLES_PER_FPS;
 	/* 21 / 20 is overhead factor */
 	vpp_freq += vpp_freq / 20;
-	vsp_freq = mbs_per_second * caps->mb_cycles_vsp;
 
+	vsp_freq = (u64)mbs_per_second * caps->mb_cycles_vsp;
 	/* 10 / 7 is overhead factor */
-	vsp_freq += ((fps * data_size * 8) * 10) / 7;
+	vsp_freq += ((u64)fps * data_size * 8ULL * 10ULL) / 7ULL;
+	if (inst->domain == DECODER &&
+	    iris_res_is_less_than(width, height, 1280, 720))
+		vsp_freq *= 3;
 
-	return max(vpp_freq, vsp_freq);
+	fw_freq = (u64)fps * IRIS_VPU2_FW_CYCLES_PER_FPS;
+
+	return max3(vpp_freq, vsp_freq, fw_freq);
 }
 
 const struct vpu_ops iris_vpu2_ops = {

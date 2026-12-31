@@ -21,6 +21,8 @@
 
 #define HFI_CMD_SYS_INIT				0x10001
 #define HFI_CMD_SYS_PC_PREP				0x10002
+#define HFI_CMD_SYS_SET_RESOURCE			0x10003
+#define HFI_CMD_SYS_RELEASE_RESOURCE			0x10004
 #define HFI_CMD_SYS_SET_PROPERTY			0x10005
 #define HFI_CMD_SYS_GET_PROPERTY			0x10006
 #define HFI_CMD_SYS_SESSION_INIT			0x10007
@@ -82,6 +84,7 @@
 
 #define HFI_PROPERTY_SYS_CODEC_POWER_PLANE_CTRL		0x5
 #define HFI_PROPERTY_SYS_IMAGE_VERSION			0x6
+#define HFI_PROPERTY_SYS_UBWC_CONFIG			0x8
 
 #define HFI_PROPERTY_PARAM_FRAME_SIZE			0x1001
 #define HFI_PROPERTY_PARAM_UNCOMPRESSED_PLANE_ACTUAL_INFO	0x1002
@@ -98,9 +101,11 @@
 #define HFI_PROPERTY_PARAM_VDEC_COLOUR_SPACE		0x100300a
 #define HFI_CORE_ID_1					1
 #define HFI_COLOR_FORMAT_NV12				0x02
+#define HFI_COLOR_FORMAT_NV21				0x03
 #define HFI_COLOR_FORMAT_NV12_UBWC			0x8002
 
 #define HFI_MSG_SYS_INIT				0x20001
+#define HFI_MSG_SYS_RELEASE_RESOURCE			0x20003
 #define HFI_MSG_SYS_SESSION_INIT			0x20006
 #define HFI_MSG_SYS_SESSION_END				0x20007
 #define HFI_MSG_SYS_COV					0x20009
@@ -325,6 +330,46 @@ struct hfi_msg_session_flush_done_pkt {
 
 struct hfi_enable {
 	u32 enable;
+};
+
+#define HFI_RESOURCE_SYSCACHE				0x00000002
+
+struct hfi_resource_subcache_type {
+	u32 size;
+	u32 sc_id;
+};
+
+struct hfi_cmd_sys_set_resource_pkt {
+	struct hfi_pkt_hdr hdr;
+	u32 resource_handle;
+	u32 resource_type;
+	u32 num_entries;
+	struct hfi_resource_subcache_type entries[];
+};
+
+struct hfi_cmd_sys_release_resource_pkt {
+	struct hfi_pkt_hdr hdr;
+	u32 resource_type;
+	u32 resource_handle;
+};
+
+struct hfi_sys_ubwc_config {
+	u32 size;
+	u32 packet_type;
+	struct {
+		u32 max_channel_override : 1;
+		u32 mal_length_override : 1;
+		u32 hb_override : 1;
+		u32 bank_swzl_level_override : 1;
+		u32 bank_spreading_override : 1;
+		u32 reserved : 27;
+	} override_bit_info;
+	u32 max_channels;
+	u32 mal_length;
+	u32 highest_bank_bit;
+	u32 bank_swzl_level;
+	u32 bank_spreading;
+	u32 reserved[2];
 };
 
 struct hfi_profile_level {

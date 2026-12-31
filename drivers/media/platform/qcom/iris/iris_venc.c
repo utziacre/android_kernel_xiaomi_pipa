@@ -89,6 +89,12 @@ static const u32 iris_venc_formats_out[] = {
 	[IRIS_FMT_QC08C] = V4L2_PIX_FMT_QC08C,
 };
 
+static inline bool iris_venc_supports_nv21(struct iris_inst *inst)
+{
+	return inst->core->hfi_sys_ops &&
+	       inst->core->hfi_sys_ops->sys_set_subcaches != NULL;
+}
+
 static bool check_format(struct iris_inst *inst, u32 pixfmt, u32 type)
 {
 	unsigned int size, i;
@@ -96,6 +102,8 @@ static bool check_format(struct iris_inst *inst, u32 pixfmt, u32 type)
 
 	switch (type) {
 	case V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE:
+		if (pixfmt == V4L2_PIX_FMT_NV21 && iris_venc_supports_nv21(inst))
+			return true;
 		fmt = iris_venc_formats_out;
 		size = ARRAY_SIZE(iris_venc_formats_out);
 		break;
@@ -124,6 +132,8 @@ static u32 find_format_by_index(struct iris_inst *inst, u32 index, u32 type)
 	case V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE:
 		fmt = iris_venc_formats_out;
 		size = ARRAY_SIZE(iris_venc_formats_out);
+		if (index == size && iris_venc_supports_nv21(inst))
+			return V4L2_PIX_FMT_NV21;
 		break;
 	case V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE:
 		fmt = iris_venc_formats_cap;
@@ -539,8 +549,10 @@ int iris_venc_qbuf(struct iris_inst *inst, struct vb2_v4l2_buffer *vbuf)
 	if (ret)
 		return ret;
 
-	if (buf->type == BUF_INPUT)
+	if (buf->type == BUF_INPUT) {
+		inst->queued_input_count++;
 		iris_set_ts_metadata(inst, vbuf);
+	}
 
 	q = v4l2_m2m_get_vq(inst->m2m_ctx, vb2->type);
 	if (!vb2_is_streaming(q)) {

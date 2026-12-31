@@ -120,6 +120,7 @@ struct iris_inst {
 	bool				last_buffer_dequeued;
 	u64				last_buf_ns;
 	u32				frame_counter;
+	u32				queued_input_count;
 	u32				frame_rate;
 	u32				operating_rate;
 	u32				hfi_rc_type;

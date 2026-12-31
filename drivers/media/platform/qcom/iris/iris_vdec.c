@@ -426,8 +426,10 @@ int iris_vdec_qbuf(struct iris_inst *inst, struct vb2_v4l2_buffer *vbuf)
 	if (ret)
 		return ret;
 
-	if (buf->type == BUF_INPUT)
+	if (buf->type == BUF_INPUT) {
+		inst->queued_input_count++;
 		iris_set_ts_metadata(inst, vbuf);
+	}
 
 	q = v4l2_m2m_get_vq(inst->m2m_ctx, vb2->type);
 	if (!vb2_is_streaming(q)) {

@@ -3,6 +3,7 @@
  * Copyright (c) 2022-2024 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
+#include <linux/limits.h>
 #include <linux/pm_opp.h>
 #include <linux/pm_runtime.h>
 #include <media/v4l2-mem2mem.h>
@@ -68,9 +69,15 @@ static int iris_vote_interconnects(struct iris_inst *inst)
 
 	vote_data->width = inp_f->fmt.pix_mp.width;
 	vote_data->height = inp_f->fmt.pix_mp.height;
-	vote_data->fps = DEFAULT_FPS;
+	vote_data->fps = max(inst->operating_rate, inst->frame_rate);
+	if (!vote_data->fps)
+		vote_data->fps = DEFAULT_FPS;
 
-	inst->power.icc_bw = iris_calc_bw(inst, vote_data);
+	if (inst->queued_input_count < 16 &&
+	    inst->core->iris_platform_data->bw_tbl_dec_size > 0)
+		inst->power.icc_bw = inst->core->iris_platform_data->bw_tbl_dec[0].bw_ddr;
+	else
+		inst->power.icc_bw = iris_calc_bw(inst, vote_data);
 
 	return iris_set_interconnects(inst);
 }
@@ -87,7 +94,10 @@ static int iris_set_clocks(struct iris_inst *inst)
 		if (!instance->max_input_data_size)
 			continue;
 
-		freq += instance->power.min_freq;
+		if (instance->power.min_freq == ULONG_MAX || freq == ULONG_MAX)
+			freq = ULONG_MAX;
+		else
+			freq += instance->power.min_freq;
 	}
 
 	core->power.clk_freq = freq;

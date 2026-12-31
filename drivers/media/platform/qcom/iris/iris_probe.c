@@ -10,6 +10,7 @@
 #include <linux/pm_opp.h>
 #include <linux/pm_runtime.h>
 #include <linux/reset.h>
+#include <linux/soc/qcom/llcc-qcom.h>
 #include <linux/soc/qcom/ubwc.h>
 
 #include "iris_core.h"
@@ -274,6 +275,11 @@ static void iris_sys_error_handler(struct work_struct *work)
 	iris_core_init(core);
 }
 
+static void iris_put_llcc_slice(void *data)
+{
+	llcc_slice_putd(data);
+}
+
 static int iris_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -325,6 +331,18 @@ static int iris_probe(struct platform_device *pdev)
 	ret = iris_init_resources(core);
 	if (ret)
 		return ret;
+
+	core->llcc_slice = llcc_slice_getd(LLCC_VIDSC0);
+	if (IS_ERR(core->llcc_slice)) {
+		if (PTR_ERR(core->llcc_slice) == -EPROBE_DEFER)
+			return -EPROBE_DEFER;
+		core->llcc_slice = NULL;
+	} else if (core->llcc_slice) {
+		ret = devm_add_action_or_reset(core->dev, iris_put_llcc_slice,
+					       core->llcc_slice);
+		if (ret)
+			return ret;
+	}
 
 	ret = iris_reserve_iova_region(dev, &core->iova_state, IRIS_NP_RESERVE_IOVA_START,
 				       IRIS_NP_RESERVE_IOVA_SIZE);

@@ -245,6 +245,8 @@ void iris_vb2_stop_streaming(struct vb2_queue *q)
 		goto exit;
 
 	ret = iris_session_streamoff(inst, q->type);
+	if (V4L2_TYPE_IS_OUTPUT(q->type))
+		inst->queued_input_count = 0;
 	if (ret)
 		goto exit;
 

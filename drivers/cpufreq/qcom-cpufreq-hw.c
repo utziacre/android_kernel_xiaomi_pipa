@@ -665,6 +665,16 @@ static void qcom_cpufreq_ready(struct cpufreq_policy *policy)
 		enable_irq(data->throttle_irq);
 }
 
+static int qcom_cpufreq_hw_suspend(struct cpufreq_policy *policy)
+{
+	struct qcom_cpufreq_data *data = policy->driver_data;
+
+	irq_work_sync(&data->bw_irq_work);
+	cancel_work_sync(&data->bw_work);
+
+	return 0;
+}
+
 static struct cpufreq_driver cpufreq_qcom_hw_driver = {
 	.flags		= CPUFREQ_NEED_INITIAL_FREQ_CHECK |
 			  CPUFREQ_HAVE_GOVERNOR_PER_POLICY |
@@ -676,6 +686,7 @@ static struct cpufreq_driver cpufreq_qcom_hw_driver = {
 	.exit		= qcom_cpufreq_hw_cpu_exit,
 	.online		= qcom_cpufreq_hw_cpu_online,
 	.offline	= qcom_cpufreq_hw_cpu_offline,
+	.suspend	= qcom_cpufreq_hw_suspend,
 	.register_em	= cpufreq_register_em_with_opp,
 	.fast_switch    = qcom_cpufreq_hw_fast_switch,
 	.name		= "qcom-cpufreq-hw",

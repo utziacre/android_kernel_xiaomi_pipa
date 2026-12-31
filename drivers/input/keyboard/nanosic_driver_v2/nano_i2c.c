@@ -213,6 +213,9 @@ Nanosic_i2c_write(struct nano_i2c_client* i2c_client, void *buf, size_t len)
         return -1;
     }
 
+    if (Nanosic_PM_is_suspended())
+        return -EAGAIN;
+
     Nanosic_PM_try_wakeup();
 
     tmp_buf[0] = i2c_client->i2c_slave_addr;
@@ -380,6 +383,9 @@ Nanosic_i2c_read_handler(void* data)
         return -1;
     }
 
+    if (Nanosic_PM_is_suspended())
+        return 0;
+
     Nanosic_PM_try_wakeup();
     datalen = Nanosic_i2c_read(i2c_client,buf,sizeof(buf));
     if(datalen > 0){
@@ -405,6 +411,9 @@ Nanosic_i2c_irq(int irq, void *dev_id)
         dbgprint(ERROR_LEVEL,"i2c_client is NULL\n");
         return IRQ_HANDLED;
     }
+
+    if (Nanosic_PM_is_suspended())
+        return IRQ_HANDLED;
 
     Nanosic_workQueue_schedule(i2c_client->worker);
 

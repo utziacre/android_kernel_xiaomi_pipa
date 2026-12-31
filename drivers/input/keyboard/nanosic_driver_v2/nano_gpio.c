@@ -321,9 +321,9 @@ void Nanosic_GPIO_reset(void)
 		return;
 
 	gpiod_set_value_cansleep(gpio_reset, 0);
-	mdelay(100);
+	msleep(100);
 	gpiod_set_value_cansleep(gpio_reset, 1);
-	mdelay(500);
+	msleep(500);
 	dbgprint(ALERT_LEVEL, "reset wn8030\n");
 }
 

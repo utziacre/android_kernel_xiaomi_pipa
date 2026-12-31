@@ -53,6 +53,9 @@ static void keyboard_resume_work(struct work_struct *work)
 {
 	int ret;
 
+	if (!mdata || READ_ONCE(mdata->dev_pm_suspend))
+		return;
+
 	dbgprint(ALERT_LEVEL, "keyboard_resume_work: enter\n");
 	ret = Nanosic_cache_put();
 	if (ret < 0)
@@ -72,6 +75,9 @@ static void keyboard_resume_work(struct work_struct *work)
 
 static void keyboard_suspend_work(struct work_struct *work)
 {
+	if (!mdata || READ_ONCE(mdata->dev_pm_suspend))
+		return;
+
 	dbgprint(ALERT_LEVEL, "keyboard_suspend_work: enter\n");
 	Nanosic_state_write(SCREEN_OFF);
 	Nanosic_GPIO_sleep(false);
@@ -164,11 +170,18 @@ static int xiaomi_keyboard_pm_suspend(struct device *dev)
 	if (!mdata)
 		return 0;
 
+	WRITE_ONCE(mdata->dev_pm_suspend, true);
+	Nanosic_PM_suspend();
+	if (mdata->event_wq)
+		flush_workqueue(mdata->event_wq);
+	if (gI2c_client && gI2c_client->worker &&
+	    gI2c_client->worker->worker_queue)
+		flush_workqueue(gI2c_client->worker->worker_queue);
+
 	if (mdata->irq > 0)
 		enable_irq_wake(mdata->irq);
 	if (g_wakeup_irqno > 0)
 		enable_irq_wake(g_wakeup_irqno);
-	mdata->dev_pm_suspend = true;
 	return 0;
 }
 
@@ -181,7 +194,8 @@ static int xiaomi_keyboard_pm_resume(struct device *dev)
 		disable_irq_wake(mdata->irq);
 	if (g_wakeup_irqno > 0)
 		disable_irq_wake(g_wakeup_irqno);
-	mdata->dev_pm_suspend = false;
+	Nanosic_PM_resume();
+	WRITE_ONCE(mdata->dev_pm_suspend, false);
 	return 0;
 }
 
@@ -194,7 +208,7 @@ static int nanosic_803_probe(struct i2c_client *client)
 {
 	struct nano_i2c_client *I2client = NULL;
 	int irqno, ret;
-	u32 irq_flags = IRQF_ONESHOT | IRQF_TRIGGER_RISING | IRQF_NO_SUSPEND;
+	u32 irq_flags = IRQF_ONESHOT | IRQF_TRIGGER_RISING;
 
 	if (IS_ERR_OR_NULL(client))
 		return -EINVAL;

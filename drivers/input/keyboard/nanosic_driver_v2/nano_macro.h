@@ -242,6 +242,9 @@ extern int  Nanosic_cache_put(void);
 extern void Nanosic_PM_init(void);
 extern void Nanosic_PM_free(void);
 extern void Nanosic_PM_try_wakeup(void);
+extern void Nanosic_PM_suspend(void);
+extern void Nanosic_PM_resume(void);
+extern bool Nanosic_PM_is_suspended(void);
 
 extern char gVers803x[21];
 extern char gVers176x[21];

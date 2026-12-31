@@ -997,8 +997,8 @@ static int iris_hfi_gen1_set_num_bufs(struct iris_inst *inst, u32 plane)
 	if (inst->domain == DECODER) {
 		if (iris_split_mode_enabled(inst)) {
 			buf_count.type = HFI_BUFFER_OUTPUT;
-			buf_count.count_actual = iris_vpu_buf_count(inst, BUF_DPB);
-			buf_count.count_min_host = iris_vpu_buf_count(inst, BUF_DPB);
+			buf_count.count_actual = VIDEO_MAX_FRAME;
+			buf_count.count_min_host = VIDEO_MAX_FRAME;
 
 			ret = hfi_gen1_set_property(inst, ptype, &buf_count, sizeof(buf_count));
 			if (ret)

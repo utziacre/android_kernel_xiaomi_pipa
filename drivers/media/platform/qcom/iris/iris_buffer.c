@@ -420,8 +420,6 @@ static u32 iris_dec_bitstream_buffer_size(struct iris_inst *inst)
 	 * where YUVsize = resolution_in_MBs * MBs_in_pixel * 3 / 2
 	 */
 	frame_size = base_res_mbs * (16 * 16) * 3 / 2 / div_factor;
-	if (inst->codec == V4L2_PIX_FMT_HEVC || inst->codec == V4L2_PIX_FMT_VP9)
-		frame_size += frame_size >> 2;
 
 	return ALIGN(frame_size, PIXELS_4K);
 }

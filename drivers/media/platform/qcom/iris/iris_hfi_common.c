@@ -215,6 +215,7 @@ err_power_off:
 	core->llcc_fw_set = false;
 	iris_vpu_power_off(core);
 error:
+	core->state = IRIS_CORE_ERROR;
 	dev_err(core->dev, "failed to resume\n");
 
 	return -EBUSY;

@@ -152,7 +152,6 @@ struct qcom_geni_serial_port {
 	int wakeup_irq;
 	bool rx_tx_swap;
 	bool cts_rts_swap;
-	bool manual_flow;
 	bool tx_kick_enabled;
 	struct irq_work tx_kick;
 	struct qcom_geni_private_data private_data;
@@ -240,7 +239,7 @@ static unsigned int qcom_geni_serial_get_mctrl(struct uart_port *uport)
 
 	if (uart_console(uport)) {
 		mctrl |= TIOCM_CTS;
-	} else {
+	} else if (!pm_runtime_status_suspended(uport->dev)) {
 		geni_ios = readl(uport->membase + SE_GENI_IOS);
 		if (!(geni_ios & IO2_DATA_IN))
 			mctrl |= TIOCM_CTS;
@@ -263,7 +262,10 @@ static void qcom_geni_serial_set_mctrl(struct uart_port *uport,
 	if (mctrl & TIOCM_LOOP)
 		port->loopback = RX_TX_CTS_RTS_SORTED;
 
-	if (port->manual_flow && !(mctrl & TIOCM_RTS) && !uport->suspended)
+	if (pm_runtime_status_suspended(uport->dev))
+		return;
+
+	if (!(mctrl & TIOCM_RTS) && !uport->suspended)
 		uart_manual_rfr = UART_MANUAL_RFR_EN | UART_RFR_NOT_READY;
 	writel(uart_manual_rfr, uport->membase + SE_UART_MANUAL_RFR);
 
@@ -1293,7 +1295,6 @@ out_unlock:
 static int setup_fifos(struct qcom_geni_serial_port *port)
 {
 	struct uart_port *uport;
-	u32 old_rx_fifo_depth = port->rx_fifo_depth;
 
 	uport = &port->uport;
 	port->tx_fifo_depth = geni_se_get_tx_fifo_depth(&port->se);
@@ -1302,19 +1303,11 @@ static int setup_fifos(struct qcom_geni_serial_port *port)
 	uport->fifosize =
 		(port->tx_fifo_depth * port->tx_fifo_width) / BITS_PER_BYTE;
 
-	if (port->rx_buf && (old_rx_fifo_depth != port->rx_fifo_depth) && port->rx_fifo_depth) {
-		/*
-		 * Use krealloc rather than krealloc_array because rx_buf is
-		 * accessed as 1 byte entries as well as 4 byte entries so it's
-		 * not necessarily an array.
-		 */
-		port->rx_buf = devm_krealloc(uport->dev, port->rx_buf,
-					     port->rx_fifo_depth * sizeof(u32),
-					     GFP_KERNEL);
-		if (!port->rx_buf)
-			return -ENOMEM;
-	}
-
+	/*
+	 * In SE DMA mode port->rx_buf is allocated with DMA_RX_BUF_SIZE and
+	 * persistently DMA-mapped at probe; never shrink/realloc it here or
+	 * port->rx_dma_addr becomes a dangling DMA mapping (use-after-free).
+	 */
 	return 0;
 }
 
@@ -1554,21 +1547,11 @@ static void qcom_geni_serial_set_termios(struct uart_port *uport,
 	else
 		stop_bit_len = TX_STOP_BIT_LEN_1;
 
-	/* Configure flow control based on CRTSCTS flag.
-	 * When CRTSCTS is set, use HW/auto flow control mode, where HW
-	 * controls the RTS/CTS pin based FIFO state.
-	 * When CRTSCTS is clear, the CTS pin value is ignored for TX
-	 * path and RTS pin can be set/cleared using registers, for RX
-	 * path.
-	 */
-
-	if (termios->c_cflag & CRTSCTS) {
+	/* flow control, clear the CTS_MASK bit if using flow control. */
+	if (termios->c_cflag & CRTSCTS)
 		tx_trans_cfg &= ~UART_CTS_MASK;
-		port->manual_flow = false;
-	} else {
+	else
 		tx_trans_cfg |= UART_CTS_MASK;
-		port->manual_flow = true;
-	}
 
 	if (baud) {
 		uart_update_timeout(uport, termios->c_cflag, baud);

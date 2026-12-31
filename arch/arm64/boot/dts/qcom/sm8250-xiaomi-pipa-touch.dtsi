@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+/*
+ * Xiaomi Pad 6 (pipa) Novatek NT36532 SPI touchscreen and stylus resources
+ * derived from the 4.19 pipa-sm8250.dtsi definition.
+ */
+
+&spi4 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&qup_spi4_data_clk>, <&qup_spi4_cs_gpio>;
+	cs-gpios = <&tlmm 11 GPIO_ACTIVE_LOW>;
+	status = "okay";
+
+	touchscreen@0 {
+		compatible = "novatek,NVT-ts-spi";
+		reg = <0>;
+		spi-max-frequency = <19200000>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <39 IRQ_TYPE_EDGE_RISING>;
+		novatek,irq-gpios = <&tlmm 39 GPIO_ACTIVE_HIGH>;
+		panel = <&panel>;
+
+		pinctrl-names = "pmx_ts_active", "pmx_ts_suspend";
+		pinctrl-0 = <&pipa_touch_irq_active>;
+		pinctrl-1 = <&pipa_touch_irq_suspend>;
+
+		novatek,pen-support;
+		novatek,stylus-resol-double;
+
+		novatek,config-array-size = <2>;
+		novatek,cfg_0 {
+			novatek,display-maker = <0x42>;
+			novatek,fw-name = "novatek/nt36532_csot.bin";
+			novatek,mp-name = "novatek_nt36532_m82_mp_csot.bin";
+		};
+
+		novatek,cfg_1 {
+			novatek,display-maker = <0x36>;
+			novatek,fw-name = "novatek/nt36532_tianma.bin";
+			novatek,mp-name = "novatek_nt36532_m82_mp_tm.bin";
+		};
+	};
+};
+
+&tlmm {
+	pipa_touch_irq_active: pipa-touch-irq-active-state {
+		pins = "gpio39";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-pull-up;
+	};
+
+	pipa_touch_irq_suspend: pipa-touch-irq-suspend-state {
+		pins = "gpio39";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-pull-up;
+	};
+};

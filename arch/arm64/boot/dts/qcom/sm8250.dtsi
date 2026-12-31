@@ -952,7 +952,7 @@
 		};
 	};
 
-	soc: soc@0 {
+	soc: soc {
 		#address-cells = <2>;
 		#size-cells = <2>;
 		ranges = <0 0 0 0 0x10 0>;
@@ -2528,6 +2528,7 @@
 			power-domains = <&gcc UFS_PHY_GDSC>;
 
 			iommus = <&apps_smmu 0x0e0 0>, <&apps_smmu 0x4e0 0>;
+			qcom,ice = <&ufs_ice>;
 
 			clock-names =
 				"core_clk",
@@ -2604,6 +2605,13 @@
 			#phy-cells = <0>;
 
 			status = "disabled";
+		};
+
+		ufs_ice: crypto@1d90000 {
+			compatible = "qcom,sm8250-inline-crypto-engine",
+				     "qcom,inline-crypto-engine";
+			reg = <0 0x01d90000 0 0x8000>;
+			clocks = <&gcc GCC_UFS_PHY_ICE_CORE_CLK>;
 		};
 
 		cryptobam: dma-controller@1dc4000 {

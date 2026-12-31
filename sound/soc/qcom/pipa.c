@@ -53,7 +53,16 @@ static int pipa_hw_params(struct snd_pcm_substream *substream,
 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
 	struct snd_soc_dai *cpu = snd_soc_rtd_to_cpu(rtd, 0);
 	const unsigned int offsets[] = { 0, 4 };
-	int ret;
+	/*
+	 * Landscape stereo mapping across the four AW88261 amplifiers:
+	 *   SPK0 (3-0034, tl) & SPK3 (3-0035, tr) -> TDM slot 0 (Left)
+	 *   SPK1 (1-0036, bl) & SPK2 (1-0037, br) -> TDM slot 1 (Right)
+	 * Keep distinct TX feedback slots (0..3) so the amps never collide.
+	 */
+	static const unsigned int rx_masks[4] = {
+		BIT(0), BIT(1), BIT(1), BIT(0)
+	};
+	int i, ret;
 
 	/* Four 32-bit TDM slots on the wire, two active channels at offsets 0 and 4. */
 	ret = snd_soc_dai_set_tdm_slot(cpu, 0, 0x3, 4, 32);
@@ -62,6 +71,12 @@ static int pipa_hw_params(struct snd_pcm_substream *substream,
 	ret = snd_soc_dai_set_channel_map(cpu, 0, NULL, 2, offsets);
 	if (ret)
 		return ret;
+	for (i = 0; i < rtd->dai_link->num_codecs && i < ARRAY_SIZE(rx_masks); i++) {
+		ret = snd_soc_dai_set_tdm_slot(snd_soc_rtd_to_codec(rtd, i),
+					       BIT(i), rx_masks[i], 4, 32);
+		if (ret)
+			return ret;
+	}
 	return snd_soc_dai_set_sysclk(cpu, Q6AFE_LPASS_CLK_ID_TER_TDM_IBIT,
 				      48000 * 4 * 32, SNDRV_PCM_STREAM_PLAYBACK);
 }

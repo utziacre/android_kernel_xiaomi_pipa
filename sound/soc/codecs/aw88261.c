@@ -162,6 +162,9 @@ static int aw88261_dev_configure_syspll(struct aw88261 *aw88261)
 				aw88261->rxr_slotvld_mask);
 		if (ret)
 			return ret;
+
+		if (!aw88261->fmt_set)
+			return aw88261_dev_check_pll(aw_dev);
 	}
 
 	/* PLL divider must be used for 8/16/32 kHz modes */
@@ -435,7 +438,7 @@ static int aw88261_dev_reg_update(struct aw88261 *aw88261,
 		return ret;
 
 	if (aw_dev->prof_cur != aw_dev->prof_index)
-		vol_desc->ctl_volume = 0;
+		vol_desc->ctl_volume = vol_desc->init_volume;
 
 	/* keep min volume */
 	aw88261_dev_set_volume(aw_dev, vol_desc->mute_volume);
@@ -868,13 +871,14 @@ static int aw88261_set_tdm_slot(struct snd_soc_dai *dai,
 			return -EINVAL;
 
 		aw88261->rxl_slotvld_mask = chan << AW88261_I2S_RXL_SLOTVLD_START_BIT;
-	}
-
-	if ((rx_mask & ~BIT(chan)) != 0) {
-		if ((chan = __ffs(rx_mask & ~BIT(chan))) > 16)
-			return -EINVAL;
-
 		aw88261->rxr_slotvld_mask = chan << AW88261_I2S_RXR_SLOTVLD_START_BIT;
+
+		if ((rx_mask & ~BIT(chan)) != 0) {
+			if ((chan = __ffs(rx_mask & ~BIT(chan))) > 16)
+				return -EINVAL;
+
+			aw88261->rxr_slotvld_mask = chan << AW88261_I2S_RXR_SLOTVLD_START_BIT;
+		}
 	}
 
 	aw88261->tdm_set = true;
@@ -1141,6 +1145,9 @@ static int aw88261_dev_init(struct aw88261 *aw88261, struct aw_container *aw_cfg
 		return ret;
 	}
 
+	/* Use ACF profile initial volume (0 dB / factory trim) instead of -22.5 dB default */
+	aw_dev->volume_desc.ctl_volume = aw_dev->volume_desc.init_volume;
+
 	ret = aw88261_frcset_check(aw88261);
 	if (ret) {
 		dev_err(aw_dev->dev, "aw88261_frcset_check ret = %d\n", ret);
@@ -1293,7 +1300,7 @@ static int aw88261_init(struct aw88261 *aw88261, struct i2c_client *i2c, struct 
 	aw_dev->prof_info.prof_type = AW88395_DEV_NONE_TYPE_ID;
 	aw_dev->channel = 0;
 	aw_dev->fw_status = AW88261_DEV_FW_FAILED;
-	aw_dev->volume_desc.ctl_volume = AW88261_CTL_DEFAULT_VOL;
+	aw_dev->volume_desc.ctl_volume = 0;
 	aw_dev->volume_desc.mute_volume = AW88261_MUTE_VOL;
 	aw88261_parse_channel_dt(aw88261);
 
@@ -1377,16 +1384,10 @@ static const struct i2c_device_id aw88261_i2c_id[] = {
 };
 MODULE_DEVICE_TABLE(i2c, aw88261_i2c_id);
 
-static const struct of_device_id aw88261_of_table[] = {
-	{ .compatible = "awinic,aw88261" },
-	{ }
-};
-MODULE_DEVICE_TABLE(of, aw88261_of_table);
-
 static struct i2c_driver aw88261_i2c_driver = {
 	.driver = {
 		.name = "aw88261",
-		.of_match_table = aw88261_of_table,
+		.of_match_table = aw88261_of_match,
 	},
 	.probe = aw88261_i2c_probe,
 	.id_table = aw88261_i2c_id,

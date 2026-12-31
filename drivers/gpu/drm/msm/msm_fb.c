@@ -154,8 +154,8 @@ msm_framebuffer_init(struct drm_device *dev, const struct drm_format_info *info,
 	format = mdp_get_format(kms, mode_cmd->pixel_format,
 			mode_cmd->modifier[0]);
 	if (!format) {
-		DRM_DEV_ERROR(dev->dev, "unsupported pixel format: %p4cc\n",
-			      &mode_cmd->pixel_format);
+		drm_dbg_kms(dev, "unsupported pixel format: %p4cc\n",
+			    &mode_cmd->pixel_format);
 		ret = -EINVAL;
 		goto fail;
 	}

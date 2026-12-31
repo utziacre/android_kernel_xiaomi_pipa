@@ -1195,6 +1195,47 @@ static int dpu_plane_atomic_check(struct drm_plane *plane,
 		return 0;
 
 	/*
+	 * The plane color pipeline is advertised without backing hardware LUT/CTM.
+	 * During HDR playback, SurfaceFlinger dims SDR UI/danmaku overlays via a
+	 * 3x4 CTM (e.g. dimmingRatio=0.44x while backlight is boosted 2.25x).
+	 * Reject dimming CTMs on OVERLAY planes so drm_hwcomposer routes those
+	 * overlays through GPU composition instead of overexposing them at 2.25x,
+	 * while never rejecting PRIMARY (Client Target) or unity/gamut matrices.
+	 */
+	if (plane->type == DRM_PLANE_TYPE_OVERLAY && plane_state->color_pipeline) {
+		struct drm_colorop *colorop;
+
+		for (colorop = plane_state->color_pipeline; colorop;
+		     colorop = colorop->next) {
+			struct drm_colorop_state *cstate;
+
+			if (colorop->type != DRM_COLOROP_CTM_3X4)
+				continue;
+
+			cstate = drm_atomic_get_new_colorop_state(state, colorop);
+			if (!cstate)
+				cstate = colorop->state;
+			if (!cstate || cstate->bypass || !cstate->data ||
+			    cstate->data->length < sizeof(struct drm_color_ctm_3x4))
+				continue;
+
+			const struct drm_color_ctm_3x4 *ctm = cstate->data->data;
+			s64 row_sum = 0;
+			int j;
+
+			for (j = 0; j < 3; j++) {
+				u64 v = ctm->matrix[j];
+				s64 mag = (s64)(v & ~BIT_ULL(63));
+
+				row_sum += (v & BIT_ULL(63)) ? -mag : mag;
+			}
+			/* S31.32: 0.90 = 0xE6666666 */
+			if (row_sum > 0 && row_sum < 0xE6666666LL)
+				return -EINVAL;
+		}
+	}
+
+	/*
 	 * Force resource reallocation if the format of FB or src/dst have
 	 * changed. We might need to allocate different SSPP or SSPPs for this
 	 * plane than the one used previously.

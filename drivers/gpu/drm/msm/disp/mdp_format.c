@@ -633,7 +633,7 @@ const struct msm_format *mdp_get_format(struct msm_kms *kms, uint32_t format,
 		map_size = ARRAY_SIZE(mdp_formats_ubwc);
 		break;
 	default:
-		drm_err(kms->dev, "unsupported format modifier %llX\n", modifier);
+		drm_dbg_kms(kms->dev, "unsupported format modifier %llX\n", modifier);
 		return NULL;
 	}
 
@@ -644,8 +644,8 @@ const struct msm_format *mdp_get_format(struct msm_kms *kms, uint32_t format,
 			return f;
 	}
 
-	drm_err(kms->dev, "unsupported fmt: %p4cc modifier 0x%llX\n",
-		&format, modifier);
+	drm_dbg_kms(kms->dev, "unsupported fmt: %p4cc modifier 0x%llX\n",
+		    &format, modifier);
 
 	return NULL;
 }

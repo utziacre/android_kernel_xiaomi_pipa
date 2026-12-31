@@ -103,7 +103,7 @@ struct appended_stats {
  * System suspend serializes attempts. Device callbacks write separate fields,
  * and only the last CPU writes the sleep votes while timekeeping is frozen.
  */
-#define PIPA_ROWS 2048
+#define PIPA_ROWS 256
 enum pipa_stat { D3, F200, F300, F768, CXSD, AOSD, DDR, SMEM_BASE,
 		 NUM_STATS = SMEM_BASE + ARRAY_SIZE(subsystems) };
 enum pipa_vote { XO, MC0, ACV, SH0, NUM_VOTES };

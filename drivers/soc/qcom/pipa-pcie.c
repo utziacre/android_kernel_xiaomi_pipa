@@ -134,7 +134,7 @@ bool pipa_pcie_drv_ready(void)
 		return false;
 
 	mutex_lock(&channel_lock);
-	ready = channel && !blocked && !handed_off;
+	ready = channel && !blocked && !handed_off && pipa_pcie_xo_parent();
 	mutex_unlock(&channel_lock);
 	return ready;
 }

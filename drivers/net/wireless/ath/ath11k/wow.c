@@ -899,8 +899,13 @@ int ath11k_wow_op_resume(struct ieee80211_hw *hw)
 
 	if (smp_load_acquire(&ar->ab->pipa_offline))
 		return 0;
-	if (!ath11k_pipa_pm_enter(ar->ab))
+	if (!ath11k_pipa_pm_enter(ar->ab)) {
+		if (ar->ab->pipa_pm) {
+			ieee80211_stop_queues(hw);
+			return 0;
+		}
 		return -EBUSY;
+	}
 
 	mutex_lock(&ar->conf_mutex);
 

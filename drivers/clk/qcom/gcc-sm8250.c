@@ -3697,8 +3697,10 @@ struct clk_hw *pipa_pcie_xo_parent(void)
 	struct clk_hw *ref = &gcc_pcie_phy_refgen_clk_src.clkr.hw;
 	struct clk_hw *pll = &gpll0.clkr.hw;
 	struct clk_hw *xo = clk_hw_get_parent(aux);
+	const char *xo_name = xo ? clk_hw_get_name(xo) : NULL;
 
-	if (!xo || strcmp(clk_hw_get_name(xo), "bi_tcxo") ||
+	if (!xo_name ||
+	    (strcmp(xo_name, "bi_tcxo") && strcmp(xo_name, "bi_tcxo_ao")) ||
 	    clk_hw_get_parent(ref) != pll || clk_hw_get_parent(pll) != xo)
 		return NULL;
 	return xo;
@@ -3707,6 +3709,16 @@ struct clk_hw *pipa_pcie_xo_parent(void)
 bool pipa_pcie_only_xo_user(struct clk_hw *xo)
 {
 	unsigned int aux = __clk_get_enable_count(gcc_pcie_0_aux_clk_src.clkr.hw.clk);
+	const char *xo_name = xo ? clk_hw_get_name(xo) : NULL;
+
+	/*
+	 * Only bi_tcxo votes xo.lvl in RPMH_SLEEP_STATE. bi_tcxo_ao is
+	 * ACTIVE/WAKE-only, so PCIe holds no sleep XO vote to strip when
+	 * parented to bi_tcxo_ao (returning false avoids clearing another
+	 * driver's legitimate bi_tcxo sleep vote).
+	 */
+	if (!xo_name || strcmp(xo_name, "bi_tcxo"))
+		return false;
 
 	/* RC and PHY drop AUX together. Reject partial or foreign votes. */
 	return (aux == 0 || aux == 2) &&

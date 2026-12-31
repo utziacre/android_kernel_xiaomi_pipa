@@ -1142,6 +1142,14 @@ static int mhi_queue(struct mhi_device *mhi_dev, struct mhi_buf_info *buf_info,
 		return ret;
 
 	read_lock_irqsave(&mhi_cntrl->pm_lock, flags);
+	read_lock(&mhi_chan->lock);
+
+	if (unlikely(mhi_chan->ch_state != MHI_CH_STATE_ENABLED ||
+		     !tre_ring->base || !tre_ring->ctxt_wp ||
+		     !tre_ring->db_addr)) {
+		ret = -ENODEV;
+		goto out_unlock;
+	}
 
 	/* Packet is queued, take a usage ref to exit M3 if necessary
 	 * for host->device buffer, balanced put is done on buffer completion
@@ -1161,6 +1169,8 @@ static int mhi_queue(struct mhi_device *mhi_dev, struct mhi_buf_info *buf_info,
 	if (dir == DMA_FROM_DEVICE)
 		mhi_cntrl->runtime_put(mhi_cntrl);
 
+out_unlock:
+	read_unlock(&mhi_chan->lock);
 	read_unlock_irqrestore(&mhi_cntrl->pm_lock, flags);
 
 	return ret;

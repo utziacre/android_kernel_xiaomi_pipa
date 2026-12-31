@@ -3304,8 +3304,11 @@ static int a6xx_gmu_pm_suspend(struct adreno_device *adreno_dev)
 	if (ret)
 		goto err;
 
-	if (test_bit(GMU_PRIV_GPU_STARTED, &gmu->flags))
-		a6xx_power_off(adreno_dev);
+	if (test_bit(GMU_PRIV_GPU_STARTED, &gmu->flags)) {
+		ret = a6xx_power_off(adreno_dev);
+		if (ret)
+			goto err;
+	}
 
 	set_bit(GMU_PRIV_PM_SUSPEND, &gmu->flags);
 

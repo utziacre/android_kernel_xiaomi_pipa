@@ -3700,8 +3700,6 @@ static int32_t nvt_ts_suspend(struct device *dev)
 		buf[1] = 0x13;
 		CTP_SPI_WRITE(ts->client, buf, 2);
 
-		enable_irq_wake(ts->client->irq);
-
 		enable = (ts->db_wakeup & 0x02);
 		memset(buf, 0, sizeof(buf));
 		buf[0] = EVENT_MAP_HOST_CMD;
@@ -3778,6 +3776,8 @@ return:
 static int32_t nvt_ts_resume(struct device *dev)
 {
 	int ret = 0;
+	bool held_ws;
+
 	if (bTouchIsAwake) {
 		NVT_LOG("Touch is already resume\n");
 		return 0;
@@ -3788,8 +3788,17 @@ static int32_t nvt_ts_resume(struct device *dev)
 		return 0;
 	}
 
-	if (ts->dev_pm_suspend)
+	held_ws = READ_ONCE(ts->dev_pm_suspend);
+	if (held_ws) {
 		pm_stay_awake(dev);
+		ret = wait_for_completion_timeout(&ts->dev_pm_suspend_completion,
+						  msecs_to_jiffies(500));
+		if (!ret) {
+			NVT_ERR("system(spi) can't finished resuming procedure, skip resume\n");
+			pm_relax(dev);
+			return -ETIMEDOUT;
+		}
+	}
 
 	mutex_lock(&ts->lock);
 
@@ -3861,7 +3870,7 @@ static int32_t nvt_ts_resume(struct device *dev)
 
 	NVT_LOG("end\n");
 
-	if (ts->dev_pm_suspend)
+	if (held_ws)
 		pm_relax(dev);
 	return 0;
 }
@@ -3987,11 +3996,18 @@ static struct of_device_id nvt_match_table[] = {
 static int nvt_pm_suspend(struct device *dev)
 {
 	NVT_LOG("system enters into pm_suspend");
-	if (device_may_wakeup(dev) && ts->db_wakeup) {
+	if (ts->event_wq)
+		flush_workqueue(ts->event_wq);
+	mutex_lock(&ts->lock);
+	if (!ts->irq_wake_enabled && ts->db_wakeup &&
+	    (device_may_wakeup(dev) ||
+	     (ts->input_dev && device_may_wakeup(&ts->input_dev->dev)))) {
 		NVT_LOG("enable touch irq wake\n");
 		enable_irq_wake(ts->client->irq);
+		ts->irq_wake_enabled = true;
 	}
-	ts->dev_pm_suspend = true;
+	mutex_unlock(&ts->lock);
+	WRITE_ONCE(ts->dev_pm_suspend, true);
 	reinit_completion(&ts->dev_pm_suspend_completion);
 	NVT_LOG("system enters into pm_suspend2");
 	return 0;
@@ -4000,12 +4016,15 @@ static int nvt_pm_suspend(struct device *dev)
 static int nvt_pm_resume(struct device *dev)
 {
 	NVT_LOG("system resume from pm_suspend");
-	if (device_may_wakeup(dev) && ts->db_wakeup) {
+	mutex_lock(&ts->lock);
+	if (ts->irq_wake_enabled) {
 		NVT_LOG("disable touch irq wake\n");
 		disable_irq_wake(ts->client->irq);
+		ts->irq_wake_enabled = false;
 	}
-	ts->dev_pm_suspend = false;
-	complete(&ts->dev_pm_suspend_completion);
+	mutex_unlock(&ts->lock);
+	WRITE_ONCE(ts->dev_pm_suspend, false);
+	complete_all(&ts->dev_pm_suspend_completion);
 	NVT_LOG("system resume from pm_suspend2");
 	return 0;
 }

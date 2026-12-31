@@ -176,6 +176,7 @@ struct nvt_ts_data {
 	int ic_state;
 	int gesture_command_delayed;
 	bool dev_pm_suspend;
+	bool irq_wake_enabled;
 	struct completion dev_pm_suspend_completion;
 	uint16_t addr;
 	int8_t phys[32];

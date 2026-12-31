@@ -693,7 +693,8 @@ static void iris_hfi_gen1_handle_response(struct iris_core *core, void *response
 				iris_inst_change_state(inst, IRIS_INST_ERROR);
 
 			if (pkt_info->pkt == HFI_MSG_SESSION_FLUSH) {
-				if (!(--inst->flush_responses_pending))
+				if (inst->flush_responses_pending &&
+				    !(--inst->flush_responses_pending))
 					complete(&inst->flush_completion);
 			} else {
 				complete(&inst->completion);

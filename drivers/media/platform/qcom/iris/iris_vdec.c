@@ -216,17 +216,32 @@ int iris_vdec_s_fmt(struct iris_inst *inst, struct v4l2_format *f)
 	iris_vdec_try_fmt(inst, f);
 
 	switch (f->type) {
-	case V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE:
+	case V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE: {
+		u32 new_w, new_h;
+
 		if (!check_format(inst, f->fmt.pix_mp.pixelformat, f->type))
 			return -EINVAL;
 
 		fmt = inst->fmt_src;
+		codec_align = f->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_HEVC ? 32 : 16;
+		new_w = ALIGN(f->fmt.pix_mp.width, codec_align);
+		new_h = ALIGN(f->fmt.pix_mp.height, codec_align);
+		if (inst->state == IRIS_INST_INIT &&
+		    (inst->sub_state & IRIS_INST_SUB_LOAD_RESOURCES) &&
+		    (fmt->fmt.pix_mp.pixelformat != f->fmt.pix_mp.pixelformat ||
+		     fmt->fmt.pix_mp.width != new_w ||
+		     fmt->fmt.pix_mp.height != new_h)) {
+			int ret = inst->hfi_session_ops->session_stop(inst, f->type);
+
+			if (ret)
+				return ret;
+		}
+
 		fmt->type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
 		fmt->fmt.pix_mp.pixelformat = f->fmt.pix_mp.pixelformat;
 		inst->codec = fmt->fmt.pix_mp.pixelformat;
-		codec_align = inst->codec == V4L2_PIX_FMT_HEVC ? 32 : 16;
-		fmt->fmt.pix_mp.width = ALIGN(f->fmt.pix_mp.width, codec_align);
-		fmt->fmt.pix_mp.height = ALIGN(f->fmt.pix_mp.height, codec_align);
+		fmt->fmt.pix_mp.width = new_w;
+		fmt->fmt.pix_mp.height = new_h;
 		fmt->fmt.pix_mp.num_planes = 1;
 		fmt->fmt.pix_mp.plane_fmt[0].bytesperline = 0;
 		fmt->fmt.pix_mp.plane_fmt[0].sizeimage = iris_get_buffer_size(inst, BUF_INPUT);
@@ -255,33 +270,60 @@ int iris_vdec_s_fmt(struct iris_inst *inst, struct v4l2_format *f)
 		inst->crop.width = f->fmt.pix_mp.width;
 		inst->crop.height = f->fmt.pix_mp.height;
 		break;
-	case V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE:
+	}
+	case V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE: {
+		u32 new_w, new_h;
+
 		if (!check_format(inst, f->fmt.pix_mp.pixelformat, f->type))
 			return -EINVAL;
 
 		fmt = inst->fmt_dst;
+		switch (f->fmt.pix_mp.pixelformat) {
+		case V4L2_PIX_FMT_QC10C:
+			new_w = roundup(f->fmt.pix_mp.width, 192);
+			new_h = ALIGN(f->fmt.pix_mp.height, 16);
+			break;
+		case V4L2_PIX_FMT_P010:
+		case V4L2_PIX_FMT_NV12:
+		case V4L2_PIX_FMT_QC08C:
+		default:
+			new_w = ALIGN(f->fmt.pix_mp.width, 128);
+			new_h = ALIGN(f->fmt.pix_mp.height, 32);
+			break;
+		}
+		if (inst->state == IRIS_INST_INIT &&
+		    (inst->sub_state & IRIS_INST_SUB_LOAD_RESOURCES) &&
+		    (fmt->fmt.pix_mp.pixelformat != f->fmt.pix_mp.pixelformat ||
+		     fmt->fmt.pix_mp.width != new_w ||
+		     fmt->fmt.pix_mp.height != new_h)) {
+			int ret = inst->hfi_session_ops->session_stop(inst, f->type);
+
+			if (ret)
+				return ret;
+		}
+
 		fmt->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
 		fmt->fmt.pix_mp.pixelformat = f->fmt.pix_mp.pixelformat;
 		fmt->fmt.pix_mp.num_planes = 1;
 		switch (f->fmt.pix_mp.pixelformat) {
 		case V4L2_PIX_FMT_P010:
-			fmt->fmt.pix_mp.width = ALIGN(f->fmt.pix_mp.width, 128);
-			fmt->fmt.pix_mp.height = ALIGN(f->fmt.pix_mp.height, 32);
+			fmt->fmt.pix_mp.width = new_w;
+			fmt->fmt.pix_mp.height = new_h;
 			fmt->fmt.pix_mp.plane_fmt[0].bytesperline =
-				ALIGN(f->fmt.pix_mp.width * 2, 256);
+				ALIGN(new_w * 2, 256);
 			break;
 		case V4L2_PIX_FMT_QC10C:
-			fmt->fmt.pix_mp.width = roundup(f->fmt.pix_mp.width, 192);
-			fmt->fmt.pix_mp.height = ALIGN(f->fmt.pix_mp.height, 16);
+			fmt->fmt.pix_mp.width = new_w;
+			fmt->fmt.pix_mp.height = new_h;
 			fmt->fmt.pix_mp.plane_fmt[0].bytesperline =
-				ALIGN(f->fmt.pix_mp.width * 4 / 3, 256);
+				ALIGN(new_w * 4 / 3, 256);
 			break;
 		case V4L2_PIX_FMT_NV12:
 		case V4L2_PIX_FMT_QC08C:
-			fmt->fmt.pix_mp.width = ALIGN(f->fmt.pix_mp.width, 128);
-			fmt->fmt.pix_mp.height = ALIGN(f->fmt.pix_mp.height, 32);
+			fmt->fmt.pix_mp.width = new_w;
+			fmt->fmt.pix_mp.height = new_h;
 			fmt->fmt.pix_mp.plane_fmt[0].bytesperline =
-				ALIGN(f->fmt.pix_mp.width, 128);
+				ALIGN(new_w, 128);
 			break;
 		}
 		fmt->fmt.pix_mp.plane_fmt[0].sizeimage = iris_get_buffer_size(inst, BUF_OUTPUT);
@@ -293,6 +335,7 @@ int iris_vdec_s_fmt(struct iris_inst *inst, struct v4l2_format *f)
 		inst->crop.width = f->fmt.pix_mp.width;
 		inst->crop.height = f->fmt.pix_mp.height;
 		break;
+	}
 	default:
 		return -EINVAL;
 	}
@@ -352,6 +395,18 @@ int iris_vdec_streamon_input(struct iris_inst *inst)
 {
 	int ret;
 
+	/*
+	 * Reuse already-loaded firmware session resources across seek
+	 * streamoff/streamon (matching HFI Gen1 flush-based seek).
+	 */
+	if ((inst->sub_state & IRIS_INST_SUB_LOAD_RESOURCES) &&
+	    !(inst->sub_state & (IRIS_INST_SUB_DRC |
+				 IRIS_INST_SUB_DRAIN |
+				 IRIS_INST_SUB_FIRST_IPSC))) {
+		inst->frame_counter = 0;
+		return iris_process_streamon_input(inst);
+	}
+
 	ret = iris_set_properties(inst, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
 	if (ret)
 		return ret;
@@ -383,6 +438,24 @@ int iris_vdec_streamon_output(struct iris_inst *inst)
 {
 	const struct iris_hfi_session_ops *hfi_ops = inst->hfi_session_ops;
 	int ret;
+
+	if ((inst->sub_state & IRIS_INST_SUB_LOAD_RESOURCES) &&
+	    !(inst->sub_state & (IRIS_INST_SUB_FIRST_IPSC |
+				 IRIS_INST_SUB_DRC |
+				 IRIS_INST_SUB_DRAIN)) &&
+	    (!iris_split_mode_enabled(inst) ||
+	     (!list_empty(&inst->buffers[BUF_DPB].list) &&
+	      inst->buffers[BUF_DPB].size == iris_get_buffer_size(inst, BUF_DPB)))) {
+		ret = iris_process_streamon_output(inst);
+		if (ret)
+			goto error;
+
+		ret = iris_queue_internal_buffers(inst, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+		if (ret)
+			goto error;
+
+		return 0;
+	}
 
 	ret = hfi_ops->session_set_config_params(inst, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
 	if (ret)

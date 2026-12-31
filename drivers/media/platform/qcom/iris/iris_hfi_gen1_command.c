@@ -4,7 +4,6 @@
  */
 
 #include <linux/hash.h>
-#include <linux/soc/qcom/llcc-qcom.h>
 #include <linux/soc/qcom/ubwc.h>
 
 #include "iris_hfi_gen1.h"
@@ -119,56 +118,6 @@ static int iris_hfi_gen1_sys_ubwc_config(struct iris_core *core)
 	return ret;
 }
 
-static int iris_hfi_gen1_sys_set_subcaches(struct iris_core *core)
-{
-	struct hfi_cmd_sys_set_resource_pkt *pkt;
-	u32 packet_size;
-	int ret;
-
-	if (!core->llcc_active || !core->llcc_slice || core->llcc_fw_set)
-		return 0;
-
-	packet_size = struct_size(pkt, entries, 1);
-	pkt = kzalloc(packet_size, GFP_KERNEL);
-	if (!pkt)
-		return -ENOMEM;
-
-	pkt->hdr.size = packet_size;
-	pkt->hdr.pkt_type = HFI_CMD_SYS_SET_RESOURCE;
-	pkt->resource_handle = hash32_ptr(core->llcc_slice);
-	pkt->resource_type = HFI_RESOURCE_SYSCACHE;
-	pkt->num_entries = 1;
-	pkt->entries[0].size = llcc_get_slice_size(core->llcc_slice);
-	pkt->entries[0].sc_id = llcc_get_slice_id(core->llcc_slice);
-
-	ret = iris_hfi_queue_cmd_write_locked(core, pkt, pkt->hdr.size);
-	kfree(pkt);
-
-	if (!ret)
-		core->llcc_fw_set = true;
-
-	return ret;
-}
-
-static int iris_hfi_gen1_sys_release_subcaches(struct iris_core *core)
-{
-	struct hfi_cmd_sys_release_resource_pkt pkt = { };
-	int ret;
-
-	if (!core->llcc_fw_set || !core->llcc_slice)
-		return 0;
-
-	pkt.hdr.size = sizeof(pkt);
-	pkt.hdr.pkt_type = HFI_CMD_SYS_RELEASE_RESOURCE;
-	pkt.resource_type = HFI_RESOURCE_SYSCACHE;
-	pkt.resource_handle = hash32_ptr(core->llcc_slice);
-
-	ret = iris_hfi_queue_cmd_write_locked(core, &pkt, pkt.hdr.size);
-	core->llcc_fw_set = false;
-
-	return ret;
-}
-
 static int iris_hfi_gen1_sys_pc_prep(struct iris_core *core)
 {
 	struct hfi_sys_pc_prep_pkt pkt;
@@ -275,9 +224,29 @@ static int iris_hfi_gen1_session_start(struct iris_inst *inst, u32 plane)
 	return iris_inst_change_sub_state(inst, 0, IRIS_INST_SUB_LOAD_RESOURCES);
 }
 
+static int iris_hfi_gen1_session_flush(struct iris_inst *inst, u32 flush_type)
+{
+	struct hfi_session_flush_pkt flush_pkt = {
+		.shdr.hdr.size = sizeof(flush_pkt),
+		.shdr.hdr.pkt_type = HFI_CMD_SESSION_FLUSH,
+		.shdr.session_id = inst->session_id,
+		.flush_type = flush_type,
+	};
+	int ret;
+
+	reinit_completion(&inst->flush_completion);
+
+	ret = iris_hfi_queue_cmd_write(inst->core, &flush_pkt, flush_pkt.shdr.hdr.size);
+	if (!ret) {
+		inst->flush_responses_pending++;
+		ret = iris_wait_for_session_response(inst, true);
+	}
+
+	return ret;
+}
+
 static int iris_hfi_gen1_session_stop(struct iris_inst *inst, u32 plane)
 {
-	struct hfi_session_flush_pkt flush_pkt;
 	struct iris_core *core = inst->core;
 	struct hfi_session_pkt pkt;
 	u32 flush_type = 0;
@@ -290,18 +259,18 @@ static int iris_hfi_gen1_session_stop(struct iris_inst *inst, u32 plane)
 			else if (V4L2_TYPE_IS_CAPTURE(plane))
 				flush_type = HFI_FLUSH_OUTPUT;
 
-			reinit_completion(&inst->flush_completion);
-
-			flush_pkt.shdr.hdr.size = sizeof(struct hfi_session_flush_pkt);
-			flush_pkt.shdr.hdr.pkt_type = HFI_CMD_SESSION_FLUSH;
-			flush_pkt.shdr.session_id = inst->session_id;
-			flush_pkt.flush_type = flush_type;
-
-			ret = iris_hfi_queue_cmd_write(core, &flush_pkt, flush_pkt.shdr.hdr.size);
-			if (!ret) {
-				inst->flush_responses_pending++;
-				ret = iris_wait_for_session_response(inst, true);
-			}
+			ret = iris_hfi_gen1_session_flush(inst, flush_type);
+		} else if (inst->state == IRIS_INST_INPUT_STREAMING &&
+			   V4L2_TYPE_IS_OUTPUT(plane) &&
+			   (inst->sub_state & IRIS_INST_SUB_LOAD_RESOURCES) &&
+			   !(inst->sub_state & (IRIS_INST_SUB_DRC |
+						IRIS_INST_SUB_DRAIN |
+						IRIS_INST_SUB_FIRST_IPSC))) {
+			/*
+			 * Follow HFI Gen1 seek semantics: flush all ports and
+			 * keep session resources loaded across seek streamoff/on.
+			 */
+			ret = iris_hfi_gen1_session_flush(inst, HFI_FLUSH_ALL);
 		} else if (inst->sub_state & IRIS_INST_SUB_LOAD_RESOURCES) {
 			reinit_completion(&inst->completion);
 			iris_hfi_gen1_packet_session_cmd(inst, &pkt, HFI_CMD_SESSION_STOP);
@@ -316,7 +285,18 @@ static int iris_hfi_gen1_session_stop(struct iris_inst *inst, u32 plane)
 			if (!ret)
 				ret = iris_wait_for_session_response(inst, false);
 
-			iris_inst_change_sub_state(inst, IRIS_INST_SUB_LOAD_RESOURCES, 0);
+			iris_reset_internal_buffer_attrs(inst);
+			inst->flush_responses_pending = 0;
+			iris_inst_change_sub_state(inst,
+						   IRIS_INST_SUB_LOAD_RESOURCES |
+						   IRIS_INST_SUB_FIRST_IPSC |
+						   IRIS_INST_SUB_DRC |
+						   IRIS_INST_SUB_DRC_LAST |
+						   IRIS_INST_SUB_DRAIN |
+						   IRIS_INST_SUB_DRAIN_LAST |
+						   IRIS_INST_SUB_INPUT_PAUSE |
+						   IRIS_INST_SUB_OUTPUT_PAUSE,
+						   0);
 
 			iris_helper_buffers_done(inst, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
 						 VB2_BUF_STATE_ERROR);
@@ -340,6 +320,8 @@ static int iris_hfi_gen1_session_stop(struct iris_inst *inst, u32 plane)
 			if (!ret)
 				ret = iris_wait_for_session_response(inst, false);
 
+			iris_reset_internal_buffer_attrs(inst);
+			inst->flush_responses_pending = 0;
 			iris_inst_change_sub_state(inst, IRIS_INST_SUB_LOAD_RESOURCES, 0);
 		}
 
@@ -608,20 +590,14 @@ iris_hfi_gen1_packet_session_set_property(struct hfi_session_set_property_pkt *p
 		break;
 	}
 	case HFI_PROPERTY_PARAM_UNCOMPRESSED_PLANE_ACTUAL_CONSTRAINTS_INFO: {
+		struct hfi_uncompressed_plane_actual_constraints_info *in = pdata;
 		struct hfi_uncompressed_plane_actual_constraints_info *info = prop_data;
 
-		info->buffer_type = HFI_BUFFER_OUTPUT2;
-		info->num_planes = 2;
-		info->plane_format[0].stride_multiples = 128;
-		info->plane_format[0].max_stride = 8192;
-		info->plane_format[0].min_plane_buffer_height_multiple = 32;
-		info->plane_format[0].buffer_alignment = 256;
-		if (info->num_planes > 1) {
-			info->plane_format[1].stride_multiples = 128;
-			info->plane_format[1].max_stride = 8192;
-			info->plane_format[1].min_plane_buffer_height_multiple = 16;
-			info->plane_format[1].buffer_alignment = 256;
-		}
+		info->buffer_type = in->buffer_type;
+		info->num_planes = in->num_planes;
+		info->plane_format[0] = in->plane_format[0];
+		if (in->num_planes > 1)
+			info->plane_format[1] = in->plane_format[1];
 
 		packet->shdr.hdr.size += sizeof(*info);
 		break;
@@ -1021,16 +997,16 @@ static int iris_hfi_gen1_set_num_bufs(struct iris_inst *inst, u32 plane)
 	if (inst->domain == DECODER) {
 		if (iris_split_mode_enabled(inst)) {
 			buf_count.type = HFI_BUFFER_OUTPUT;
-			buf_count.count_actual = VIDEO_MAX_FRAME;
-			buf_count.count_min_host = VIDEO_MAX_FRAME;
+			buf_count.count_actual = iris_vpu_buf_count(inst, BUF_DPB);
+			buf_count.count_min_host = iris_vpu_buf_count(inst, BUF_DPB);
 
 			ret = hfi_gen1_set_property(inst, ptype, &buf_count, sizeof(buf_count));
 			if (ret)
 				return ret;
 
 			buf_count.type = HFI_BUFFER_OUTPUT2;
-			buf_count.count_actual = iris_vpu_buf_count(inst, BUF_DPB);
-			buf_count.count_min_host = iris_vpu_buf_count(inst, BUF_DPB);
+			buf_count.count_actual = VIDEO_MAX_FRAME;
+			buf_count.count_min_host = VIDEO_MAX_FRAME;
 
 			ret = hfi_gen1_set_property(inst, ptype, &buf_count, sizeof(buf_count));
 		} else {
@@ -1270,8 +1246,6 @@ static const struct iris_hfi_sys_ops iris_hfi_gen1_sys_ops = {
 	.sys_image_version = iris_hfi_gen1_sys_image_version,
 	.sys_interframe_powercollapse = iris_hfi_gen1_sys_interframe_powercollapse,
 	.sys_ubwc_config = iris_hfi_gen1_sys_ubwc_config,
-	.sys_set_subcaches = iris_hfi_gen1_sys_set_subcaches,
-	.sys_release_subcaches = iris_hfi_gen1_sys_release_subcaches,
 	.sys_pc_prep = iris_hfi_gen1_sys_pc_prep,
 
 	.sys_hfi_response_handler = iris_hfi_gen1_response_handler,

@@ -9,6 +9,7 @@
 #include "iris_buffer.h"
 #include "iris_common.h"
 #include "iris_ctrls.h"
+#include "iris_hfi_gen1.h"
 #include "iris_instance.h"
 #include "iris_power.h"
 #include "iris_venc.h"
@@ -91,8 +92,8 @@ static const u32 iris_venc_formats_out[] = {
 
 static inline bool iris_venc_supports_nv21(struct iris_inst *inst)
 {
-	return inst->core->hfi_sys_ops &&
-	       inst->core->hfi_sys_ops->sys_set_subcaches != NULL;
+	return inst->core->iris_firmware_data &&
+	       inst->core->iris_firmware_data->init_hfi_ops == iris_hfi_gen1_sys_ops_init;
 }
 
 static bool check_format(struct iris_inst *inst, u32 pixfmt, u32 type)

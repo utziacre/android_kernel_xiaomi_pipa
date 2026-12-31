@@ -44,6 +44,9 @@ static u64 iris_vpu2_calc_freq(struct iris_inst *inst, size_t data_size)
 
 	vpp_freq = (u64)mbs_per_second * caps->mb_cycles_vpp;
 	vpp_freq += (u64)fps * IRIS_VPU2_FW_VPP_CYCLES_PER_FPS;
+	if (inst->domain == DECODER &&
+	    iris_fmt_is_10bit(inst->fmt_dst->fmt.pix_mp.pixelformat))
+		vpp_freq += vpp_freq >> 1;
 	/* 21 / 20 is overhead factor */
 	vpp_freq += vpp_freq / 20;
 

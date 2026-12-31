@@ -171,7 +171,8 @@ int iris_hfi_pm_resume(struct iris_core *core)
 	if (ret)
 		goto error;
 
-	if (core->llcc_slice && !llcc_slice_activate(core->llcc_slice))
+	if (core->llcc_slice && ops && ops->sys_set_subcaches &&
+	    !llcc_slice_activate(core->llcc_slice))
 		core->llcc_active = true;
 
 	ret = iris_set_hw_state(core, true);

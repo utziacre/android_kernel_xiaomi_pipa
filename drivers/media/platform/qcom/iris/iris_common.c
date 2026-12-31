@@ -43,7 +43,7 @@ void iris_set_ts_metadata(struct iris_inst *inst, struct vb2_v4l2_buffer *vbuf)
 	inst->tss[inst->metadata_idx].ts_us = ts_us;
 	inst->tss[inst->metadata_idx].ts_ns = vb->timestamp;
 
-	inst->metadata_idx++;
+	inst->metadata_idx = (inst->metadata_idx + 1) % ARRAY_SIZE(inst->tss);
 }
 
 int iris_process_streamon_input(struct iris_inst *inst)

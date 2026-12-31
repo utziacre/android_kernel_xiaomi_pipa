@@ -81,7 +81,9 @@ int iris_core_init(struct iris_core *core)
 	if (ret)
 		goto error_queue_deinit;
 
-	if (core->llcc_slice && !llcc_slice_activate(core->llcc_slice))
+	if (core->llcc_slice && core->hfi_sys_ops &&
+	    core->hfi_sys_ops->sys_set_subcaches &&
+	    !llcc_slice_activate(core->llcc_slice))
 		core->llcc_active = true;
 
 	ret = iris_fw_load(core);

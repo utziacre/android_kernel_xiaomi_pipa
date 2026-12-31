@@ -3,6 +3,7 @@
  * Copyright (c) 2022-2024 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
+#include <linux/sizes.h>
 #include <media/v4l2-event.h>
 #include <media/v4l2-mem2mem.h>
 
@@ -228,11 +229,12 @@ static u32 iris_yuv_buffer_size_p010(struct iris_inst *inst)
  *
  * Note: All the alignments are hardware requirements.
  */
-static u32 iris_yuv_buffer_size_qc08c(struct iris_inst *inst)
+static u32 iris_yuv_buffer_size_qc08c(struct iris_inst *inst, bool dpb)
 {
 	u32 y_plane, uv_plane, y_stride, uv_stride;
 	u32 uv_meta_stride, uv_meta_plane;
 	u32 y_meta_stride, y_meta_plane;
+	u32 tail = 0;
 	struct v4l2_format *f = NULL;
 
 	if (inst->domain == DECODER)
@@ -261,7 +263,10 @@ static u32 iris_yuv_buffer_size_qc08c(struct iris_inst *inst)
 	uv_plane = ALIGN(uv_stride * ALIGN(f->fmt.pix_mp.height / 2, UV_SCANLINE_ALIGN_QC08C),
 			 PIXELS_4K);
 
-	return ALIGN(y_meta_plane + y_plane + uv_meta_plane + uv_plane, PIXELS_4K);
+	if (dpb)
+		tail = max_t(u32, SZ_16K, y_stride * 48);
+
+	return ALIGN(y_meta_plane + y_plane + uv_meta_plane + uv_plane + tail, PIXELS_4K);
 }
 
 /*
@@ -354,11 +359,12 @@ static u32 iris_yuv_buffer_size_qc08c(struct iris_inst *inst)
  *
  * Note: All the alignments are hardware requirements.
  */
-static u32 iris_yuv_buffer_size_qc10c(struct iris_inst *inst)
+static u32 iris_yuv_buffer_size_qc10c(struct iris_inst *inst, bool dpb)
 {
 	u32 y_plane, uv_plane, y_stride, uv_stride;
 	u32 uv_meta_stride, uv_meta_plane;
 	u32 y_meta_stride, y_meta_plane;
+	u32 tail = 0;
 	struct v4l2_format *f;
 
 	if (inst->domain == DECODER)
@@ -387,7 +393,10 @@ static u32 iris_yuv_buffer_size_qc10c(struct iris_inst *inst)
 	uv_plane = ALIGN(uv_stride * ALIGN((f->fmt.pix_mp.height + 1) >> 1, UV_SCANLINE_ALIGN),
 			 PIXELS_4K);
 
-	return ALIGN(y_meta_plane + y_plane + uv_meta_plane + uv_plane, PIXELS_4K);
+	if (dpb)
+		tail = max_t(u32, SZ_16K + SZ_8K, y_stride * 48);
+
+	return ALIGN(y_meta_plane + y_plane + uv_meta_plane + uv_plane + tail, PIXELS_4K);
 }
 
 static u32 iris_dec_bitstream_buffer_size(struct iris_inst *inst)
@@ -411,6 +420,8 @@ static u32 iris_dec_bitstream_buffer_size(struct iris_inst *inst)
 	 * where YUVsize = resolution_in_MBs * MBs_in_pixel * 3 / 2
 	 */
 	frame_size = base_res_mbs * (16 * 16) * 3 / 2 / div_factor;
+	if (inst->codec == V4L2_PIX_FMT_HEVC || inst->codec == V4L2_PIX_FMT_VP9)
+		frame_size += frame_size >> 2;
 
 	return ALIGN(frame_size, PIXELS_4K);
 }
@@ -453,18 +464,18 @@ int iris_get_buffer_size(struct iris_inst *inst,
 			return iris_dec_bitstream_buffer_size(inst);
 		case BUF_OUTPUT:
 			if (inst->fmt_dst->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_QC08C)
-				return iris_yuv_buffer_size_qc08c(inst);
+				return iris_yuv_buffer_size_qc08c(inst, false);
 			else if (inst->fmt_dst->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_QC10C)
-				return iris_yuv_buffer_size_qc10c(inst);
+				return iris_yuv_buffer_size_qc10c(inst, false);
 			else if (inst->fmt_dst->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_P010)
 				return iris_yuv_buffer_size_p010(inst);
 			else
 				return iris_yuv_buffer_size_nv12(inst);
 		case BUF_DPB:
 			if (iris_fmt_is_10bit(inst->fmt_dst->fmt.pix_mp.pixelformat))
-				return iris_yuv_buffer_size_qc10c(inst);
+				return iris_yuv_buffer_size_qc10c(inst, true);
 			else
-				return iris_yuv_buffer_size_qc08c(inst);
+				return iris_yuv_buffer_size_qc08c(inst, true);
 		default:
 			return 0;
 		}
@@ -472,7 +483,7 @@ int iris_get_buffer_size(struct iris_inst *inst,
 		switch (buffer_type) {
 		case BUF_INPUT:
 			if (inst->fmt_src->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_QC08C)
-				return iris_yuv_buffer_size_qc08c(inst);
+				return iris_yuv_buffer_size_qc08c(inst, false);
 			else
 				return iris_yuv_buffer_size_nv12(inst);
 		case BUF_OUTPUT:
@@ -695,6 +706,34 @@ static int iris_destroy_internal_buffers(struct iris_inst *inst, u32 plane, bool
 	return 0;
 }
 
+void iris_reset_internal_buffer_attrs(struct iris_inst *inst)
+{
+	static const enum iris_buffer_type int_buf_types[] = {
+		BUF_BIN,
+		BUF_ARP,
+		BUF_COMV,
+		BUF_NON_COMV,
+		BUF_LINE,
+		BUF_DPB,
+		BUF_PERSIST,
+		BUF_SCRATCH_1,
+		BUF_SCRATCH_2,
+		BUF_VPSS,
+		BUF_PARTIAL,
+	};
+	struct iris_buffer *buffer;
+	struct iris_buffers *buffers;
+	u32 i;
+
+	for (i = 0; i < ARRAY_SIZE(int_buf_types); i++) {
+		buffers = &inst->buffers[int_buf_types[i]];
+		list_for_each_entry(buffer, &buffers->list, list)
+			buffer->attr &= ~(BUF_ATTR_QUEUED |
+					  BUF_ATTR_PENDING_RELEASE |
+					  BUF_ATTR_DEFERRED);
+	}
+}
+
 int iris_destroy_all_internal_buffers(struct iris_inst *inst, u32 plane)
 {
 	return iris_destroy_internal_buffers(inst, plane, true);
@@ -754,15 +793,14 @@ int iris_alloc_and_queue_persist_bufs(struct iris_inst *inst, enum iris_buffer_t
 	int ret;
 	u32 i;
 
-	if (!list_empty(&buffers->list))
-		return 0;
+	if (list_empty(&buffers->list)) {
+		iris_fill_internal_buf_info(inst, buffer_type);
 
-	iris_fill_internal_buf_info(inst, buffer_type);
-
-	for (i = 0; i < buffers->min_count; i++) {
-		ret = iris_create_internal_buffer(inst, buffer_type, i);
-		if (ret)
-			return ret;
+		for (i = 0; i < buffers->min_count; i++) {
+			ret = iris_create_internal_buffer(inst, buffer_type, i);
+			if (ret)
+				return ret;
+		}
 	}
 
 	list_for_each_entry_safe(buffer, next, &buffers->list, list) {
@@ -853,7 +891,7 @@ static void iris_get_ts_metadata(struct iris_inst *inst, u64 timestamp_ns,
 				 struct vb2_v4l2_buffer *vbuf)
 {
 	u32 mask = V4L2_BUF_FLAG_TIMECODE | V4L2_BUF_FLAG_TSTAMP_SRC_MASK;
-	u32 i;
+	u32 i, idx;
 
 	for (i = 0; i < ARRAY_SIZE(inst->tss); ++i) {
 		if (inst->tss[i].ts_ns != timestamp_ns)
@@ -865,9 +903,10 @@ static void iris_get_ts_metadata(struct iris_inst *inst, u64 timestamp_ns,
 		return;
 	}
 
+	idx = inst->metadata_idx < ARRAY_SIZE(inst->tss) ? inst->metadata_idx : 0;
 	vbuf->flags &= ~mask;
-	vbuf->flags |= inst->tss[inst->metadata_idx].flags;
-	vbuf->timecode = inst->tss[inst->metadata_idx].tc;
+	vbuf->flags |= inst->tss[idx].flags;
+	vbuf->timecode = inst->tss[idx].tc;
 }
 
 int iris_vb2_buffer_done(struct iris_inst *inst, struct iris_buffer *buf)

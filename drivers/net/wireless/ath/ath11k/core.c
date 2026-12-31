@@ -2725,6 +2725,8 @@ static void ath11k_core_reset(struct work_struct *work)
 
 	if (!(test_bit(ATH11K_FLAG_REGISTERED, &ab->dev_flags))) {
 		ath11k_warn(ab, "ignore reset dev flags 0x%lx\n", ab->dev_flags);
+		if (ab->pipa_pm)
+			clear_bit(ATH11K_FLAG_PIPA_RESET_PENDING, &ab->dev_flags);
 		return;
 	}
 
@@ -2733,12 +2735,18 @@ static void ath11k_core_reset(struct work_struct *work)
 	 */
 	fail_cont_count = atomic_read(&ab->fail_cont_count);
 
-	if (fail_cont_count >= ATH11K_RESET_MAX_FAIL_COUNT_FINAL)
+	if (fail_cont_count >= ATH11K_RESET_MAX_FAIL_COUNT_FINAL) {
+		if (ab->pipa_pm)
+			clear_bit(ATH11K_FLAG_PIPA_RESET_PENDING, &ab->dev_flags);
 		return;
+	}
 
 	if (fail_cont_count >= ATH11K_RESET_MAX_FAIL_COUNT_FIRST &&
-	    time_before(jiffies, ab->reset_fail_timeout))
+	    time_before(jiffies, ab->reset_fail_timeout)) {
+		if (ab->pipa_pm)
+			clear_bit(ATH11K_FLAG_PIPA_RESET_PENDING, &ab->dev_flags);
 		return;
+	}
 
 	reset_count = atomic_inc_return(&ab->reset_count);
 

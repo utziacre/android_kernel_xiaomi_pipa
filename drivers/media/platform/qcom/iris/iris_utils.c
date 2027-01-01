@@ -10,6 +10,7 @@
 #include "iris_instance.h"
 #include "iris_state.h"
 #include "iris_utils.h"
+#include "iris_vpu_common.h"
 
 bool iris_res_is_less_than(u32 width, u32 height,
 			   u32 ref_width, u32 ref_height)
@@ -87,6 +88,7 @@ int iris_wait_for_session_response(struct iris_inst *inst, bool is_flush)
 			dev_err(core->dev,
 				"session response timeout (session=%#x, flush=%d), scheduling core reset\n",
 				inst->session_id, is_flush);
+			iris_vpu_dump_hang_state(core);
 			core->state = IRIS_CORE_ERROR;
 			schedule_delayed_work(&core->sys_error_handler,
 					      msecs_to_jiffies(10));

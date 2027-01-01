@@ -27,8 +27,8 @@ u32 iris_hfi_get_v4l2_color_primaries(u32 hfi_primaries)
 		return V4L2_COLORSPACE_SMPTE240M;
 	case HFI_PRIMARIES_BT2020:
 		return V4L2_COLORSPACE_BT2020;
-	case V4L2_COLORSPACE_DCI_P3:
-		return HFI_PRIMARIES_SMPTE_RP431_2;
+	case HFI_PRIMARIES_SMPTE_RP431_2:
+		return V4L2_COLORSPACE_DCI_P3;
 	default:
 		return V4L2_COLORSPACE_DEFAULT;
 	}

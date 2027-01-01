@@ -5,7 +5,9 @@
 
 #include <linux/iopoll.h>
 #include <linux/pm_opp.h>
+#include <linux/pm_runtime.h>
 #include <linux/reset.h>
+#include <linux/string.h>
 
 #include "iris_core.h"
 #include "iris_instance.h"
@@ -132,6 +134,74 @@ int iris_vpu_watchdog(struct iris_core *core, u32 intr_status)
 	return 0;
 }
 
+static bool iris_vpu_queues_empty(struct iris_core *core)
+{
+	struct iris_hfi_queue_header *cmd_q = READ_ONCE(core->command_queue.qhdr);
+	struct iris_hfi_queue_header *msg_q = READ_ONCE(core->message_queue.qhdr);
+
+	if (!cmd_q || !msg_q)
+		return false;
+
+	return cmd_q->read_idx == cmd_q->write_idx &&
+	       msg_q->read_idx == msg_q->write_idx;
+}
+
+static void iris_vpu_dump_regs(struct iris_core *core)
+{
+	u32 ctrl, wfi, intr, h2x;
+
+	ctrl = readl(core->reg_base + CTRL_STATUS);
+	wfi = readl(core->reg_base + WRAPPER_TZ_CPU_STATUS);
+	intr = readl(core->reg_base + WRAPPER_INTR_STATUS);
+	h2x = readl(core->reg_base + CPU_CS_H2XSOFTINTEN);
+
+	dev_err(core->dev,
+		"regs: ctrl=%#x wfi=%#x intr=%#x h2x=%#x cached_intr=%#x state=%d\n",
+		ctrl, wfi, intr, h2x, core->intr_status, core->state);
+}
+
+static void iris_vpu_dump_queues_and_sfr(struct iris_core *core)
+{
+	struct iris_hfi_queue_header *cmd_q = READ_ONCE(core->command_queue.qhdr);
+	struct iris_hfi_queue_header *msg_q = READ_ONCE(core->message_queue.qhdr);
+	void *sfr = READ_ONCE(core->sfr_vaddr);
+
+	if (cmd_q && msg_q) {
+		dev_err(core->dev,
+			"queues: cmd(r=%u w=%u tx=%u rx=%u) msg(r=%u w=%u tx=%u rx=%u)\n",
+			cmd_q->read_idx, cmd_q->write_idx, cmd_q->tx_req, cmd_q->rx_req,
+			msg_q->read_idx, msg_q->write_idx, msg_q->tx_req, msg_q->rx_req);
+	}
+
+	if (sfr) {
+		u32 size = *(u32 *)sfr;
+		char *msg = (char *)sfr + sizeof(u32);
+		u32 max_len = SFR_SIZE - sizeof(u32);
+
+		if (size > max_len)
+			size = max_len;
+		if (size && msg[0]) {
+			if (!memchr(msg, '\0', size))
+				msg[size - 1] = '\0';
+			dev_err(core->dev, "sfr: %s\n", msg);
+		}
+	}
+}
+
+void iris_vpu_dump_hang_state(struct iris_core *core)
+{
+	if (!core)
+		return;
+
+	if (core->reg_base && core->state != IRIS_CORE_DEINIT &&
+	    pm_runtime_get_if_active(core->dev) > 0) {
+		iris_vpu_dump_regs(core);
+		pm_runtime_put_noidle(core->dev);
+	}
+
+	iris_vpu_dump_queues_and_sfr(core);
+}
+
 int iris_vpu_prepare_pc(struct iris_core *core)
 {
 	u32 wfi_status, idle_status, pc_ready;
@@ -147,6 +217,9 @@ int iris_vpu_prepare_pc(struct iris_core *core)
 	wfi_status = readl(core->reg_base + WRAPPER_TZ_CPU_STATUS);
 	wfi_status &= BIT(0);
 	if (!wfi_status || !idle_status)
+		goto skip_power_off;
+
+	if (!iris_vpu_queues_empty(core))
 		goto skip_power_off;
 
 	ret = core->hfi_sys_ops->sys_pc_prep(core);
@@ -171,6 +244,8 @@ skip_power_off:
 	wfi_status &= BIT(0);
 	dev_err(core->dev, "skip power collapse, wfi=%#x, idle=%#x, pcr=%#x, ctrl=%#x)\n",
 		wfi_status, idle_status, pc_ready, ctrl_status);
+	iris_vpu_dump_regs(core);
+	iris_vpu_dump_queues_and_sfr(core);
 
 	return -EAGAIN;
 }

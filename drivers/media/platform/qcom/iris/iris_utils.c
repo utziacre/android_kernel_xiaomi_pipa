@@ -133,6 +133,15 @@ int iris_check_core_mbps(struct iris_inst *inst)
 	mutex_lock(&core->lock);
 	list_for_each_entry(instance, &core->instances, list) {
 		fps = max(instance->frame_rate, instance->operating_rate);
+		/*
+		 * Decoders have no S_PARM and initialize frame_rate to
+		 * MAXIMUM_FPS (480) for power-scaling startup (and may decode
+		 * offline faster than real time). Cap unthrottled decoders to
+		 * 60 fps during admission control so a concurrent encoder's
+		 * dynamic S_PARM is not falsely rejected with -ENOMEM.
+		 */
+		if (instance->domain == DECODER && !instance->operating_rate)
+			fps = min_t(u32, fps, 60);
 		total_mbps += iris_get_mbpf(instance) * fps;
 	}
 	mutex_unlock(&core->lock);

@@ -13,7 +13,6 @@
 
 #include "iris_vpu_register_defines.h"
 
-#define IRIS_VPU2_TURBO_FRAMES		16
 #define IRIS_VPU2_FW_CYCLES_PER_FPS	326389ULL
 #define IRIS_VPU2_FW_VPP_CYCLES_PER_FPS	44156ULL
 

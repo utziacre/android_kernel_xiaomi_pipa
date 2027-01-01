@@ -184,10 +184,66 @@ static void iris_hfi_gen1_packet_session_cmd(struct iris_inst *inst,
 	packet->shdr.session_id = inst->session_id;
 }
 
+static int iris_hfi_gen1_session_stop_and_release(struct iris_inst *inst,
+						bool done_bufs)
+{
+	struct iris_core *core = inst->core;
+	struct hfi_session_pkt pkt;
+	int stop_ret, rel_ret = 0;
+
+	reinit_completion(&inst->completion);
+	iris_hfi_gen1_packet_session_cmd(inst, &pkt, HFI_CMD_SESSION_STOP);
+	stop_ret = iris_hfi_queue_cmd_write(core, &pkt, pkt.shdr.hdr.size);
+	if (!stop_ret)
+		stop_ret = iris_wait_for_session_response(inst, false);
+
+	if (stop_ret != -ETIMEDOUT && core->state != IRIS_CORE_ERROR) {
+		reinit_completion(&inst->completion);
+		iris_hfi_gen1_packet_session_cmd(inst, &pkt,
+						 HFI_CMD_SESSION_RELEASE_RESOURCES);
+		rel_ret = iris_hfi_queue_cmd_write(core, &pkt, pkt.shdr.hdr.size);
+		if (!rel_ret)
+			rel_ret = iris_wait_for_session_response(inst, false);
+	}
+
+	iris_reset_internal_buffer_attrs(inst);
+	inst->flush_responses_pending = 0;
+	iris_inst_change_sub_state(inst,
+				   IRIS_INST_SUB_LOAD_RESOURCES |
+				   IRIS_INST_SUB_FIRST_IPSC |
+				   IRIS_INST_SUB_DRC |
+				   IRIS_INST_SUB_DRC_LAST |
+				   IRIS_INST_SUB_DRAIN |
+				   IRIS_INST_SUB_DRAIN_LAST |
+				   IRIS_INST_SUB_INPUT_PAUSE |
+				   IRIS_INST_SUB_OUTPUT_PAUSE,
+				   0);
+
+	if (done_bufs) {
+		iris_helper_buffers_done(inst, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
+					 VB2_BUF_STATE_ERROR);
+		iris_helper_buffers_done(inst, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+					 VB2_BUF_STATE_ERROR);
+	}
+
+	return rel_ret ? rel_ret : stop_ret;
+}
+
 static int iris_hfi_gen1_session_close(struct iris_inst *inst)
 {
 	struct hfi_session_pkt packet;
 
+	/*
+	 * Seek-flush keeps LOAD_RESOURCES active across OUTPUT streamoff/on.
+	 * Always STOP and RELEASE_RESOURCES before SESSION_END so firmware
+	 * does not reject SESSION_END with 0x1006 and leak the session slot.
+	 */
+	if (inst->domain == DECODER &&
+	    (inst->sub_state & IRIS_INST_SUB_LOAD_RESOURCES) &&
+	    inst->core->state != IRIS_CORE_ERROR)
+		iris_hfi_gen1_session_stop_and_release(inst, false);
+
+	reinit_completion(&inst->completion);
 	iris_hfi_gen1_packet_session_cmd(inst, &packet, HFI_CMD_SYS_SESSION_END);
 
 	return iris_hfi_queue_cmd_write(inst->core, &packet, packet.shdr.hdr.size);
@@ -248,6 +304,25 @@ static int iris_hfi_gen1_session_flush(struct iris_inst *inst, u32 flush_type)
 		ret = iris_wait_for_session_response(inst, true);
 	}
 
+	/*
+	 * HFI_FLUSH_ALL / HFI_FLUSH_OUTPUT returns DPB buffers via ftb_done
+	 * without setting BUF_ATTR_DEFERRED. Mark flushed DPB buffers deferred
+	 * so OUTPUT-only seek streamon re-queues them once STREAMING resumes.
+	 */
+	if (!ret && inst->domain == DECODER &&
+	    (flush_type == HFI_FLUSH_ALL || flush_type == HFI_FLUSH_OUTPUT)) {
+		struct iris_buffer *buf;
+
+		list_for_each_entry(buf, &inst->buffers[BUF_DPB].list, list) {
+			if (buf->attr & (BUF_ATTR_QUEUED | BUF_ATTR_PENDING_RELEASE))
+				continue;
+			buf->data_size = 0;
+			buf->data_offset = 0;
+			buf->attr &= ~(BUF_ATTR_DEQUEUED | BUF_ATTR_BUFFER_DONE);
+			buf->attr |= BUF_ATTR_DEFERRED;
+		}
+	}
+
 	return ret;
 }
 
@@ -278,36 +353,7 @@ static int iris_hfi_gen1_session_stop(struct iris_inst *inst, u32 plane)
 			 */
 			ret = iris_hfi_gen1_session_flush(inst, HFI_FLUSH_ALL);
 		} else if (inst->sub_state & IRIS_INST_SUB_LOAD_RESOURCES) {
-			reinit_completion(&inst->completion);
-			iris_hfi_gen1_packet_session_cmd(inst, &pkt, HFI_CMD_SESSION_STOP);
-			ret = iris_hfi_queue_cmd_write(core, &pkt, pkt.shdr.hdr.size);
-			if (!ret)
-				ret = iris_wait_for_session_response(inst, false);
-
-			reinit_completion(&inst->completion);
-			iris_hfi_gen1_packet_session_cmd(inst, &pkt,
-							 HFI_CMD_SESSION_RELEASE_RESOURCES);
-			ret = iris_hfi_queue_cmd_write(core, &pkt, pkt.shdr.hdr.size);
-			if (!ret)
-				ret = iris_wait_for_session_response(inst, false);
-
-			iris_reset_internal_buffer_attrs(inst);
-			inst->flush_responses_pending = 0;
-			iris_inst_change_sub_state(inst,
-						   IRIS_INST_SUB_LOAD_RESOURCES |
-						   IRIS_INST_SUB_FIRST_IPSC |
-						   IRIS_INST_SUB_DRC |
-						   IRIS_INST_SUB_DRC_LAST |
-						   IRIS_INST_SUB_DRAIN |
-						   IRIS_INST_SUB_DRAIN_LAST |
-						   IRIS_INST_SUB_INPUT_PAUSE |
-						   IRIS_INST_SUB_OUTPUT_PAUSE,
-						   0);
-
-			iris_helper_buffers_done(inst, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
-						 VB2_BUF_STATE_ERROR);
-			iris_helper_buffers_done(inst, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
-						 VB2_BUF_STATE_ERROR);
+			ret = iris_hfi_gen1_session_stop_and_release(inst, true);
 		}
 	} else {
 		if (inst->state == IRIS_INST_STREAMING ||
@@ -402,8 +448,13 @@ static int iris_hfi_gen1_queue_output_buffer(struct iris_inst *inst, struct iris
 	op_pkt.packet_buffer = buf->device_addr;
 	op_pkt.extradata_buffer = 0;
 	op_pkt.alloc_len = buf->buffer_size;
-	op_pkt.filled_len = buf->data_size;
-	op_pkt.offset = buf->data_offset;
+	if (buf->type == BUF_DPB) {
+		op_pkt.filled_len = 0;
+		op_pkt.offset = 0;
+	} else {
+		op_pkt.filled_len = buf->data_size;
+		op_pkt.offset = buf->data_offset;
+	}
 	op_pkt.data = 0;
 
 	if (buf->type == BUF_OUTPUT && iris_split_mode_enabled(inst))

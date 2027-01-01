@@ -598,7 +598,8 @@ int iris_queue_buffer(struct iris_inst *inst, struct iris_buffer *buf)
 	if (ret)
 		return ret;
 
-	buf->attr &= ~BUF_ATTR_DEFERRED;
+	buf->attr &= ~(BUF_ATTR_DEFERRED | BUF_ATTR_DEQUEUED |
+		       BUF_ATTR_BUFFER_DONE);
 	buf->attr |= BUF_ATTR_QUEUED;
 
 	return 0;

@@ -6,6 +6,8 @@
 #ifndef __IRIS_VPU_COMMON_H__
 #define __IRIS_VPU_COMMON_H__
 
+#define IRIS_VPU2_TURBO_FRAMES		16
+
 struct iris_core;
 
 extern const struct vpu_ops iris_vpu2_ops;

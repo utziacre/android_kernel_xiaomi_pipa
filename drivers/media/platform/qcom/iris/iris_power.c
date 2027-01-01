@@ -73,15 +73,16 @@ static int iris_vote_interconnects(struct iris_inst *inst)
 	if (!vote_data->fps)
 		vote_data->fps = DEFAULT_FPS;
 
-	if (inst->queued_input_count < 16 &&
-	    inst->core->iris_platform_data->bw_tbl_dec_size > 0)
-		inst->power.icc_bw = inst->core->iris_platform_data->bw_tbl_dec[0].bw_ddr;
-	else
-		inst->power.icc_bw = iris_calc_bw(inst, vote_data);
-
 	if (inst->domain == DECODER &&
-	    iris_fmt_is_10bit(inst->fmt_dst->fmt.pix_mp.pixelformat))
-		inst->power.icc_bw <<= 1;
+	    inst->queued_input_count < IRIS_VPU2_TURBO_FRAMES &&
+	    inst->core->iris_platform_data->bw_tbl_dec_size > 0) {
+		inst->power.icc_bw = inst->core->iris_platform_data->bw_tbl_dec[0].bw_ddr;
+	} else {
+		inst->power.icc_bw = iris_calc_bw(inst, vote_data);
+		if (inst->domain == DECODER &&
+		    iris_fmt_is_10bit(inst->fmt_dst->fmt.pix_mp.pixelformat))
+			inst->power.icc_bw <<= 1;
+	}
 
 	return iris_set_interconnects(inst);
 }

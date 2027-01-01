@@ -1397,6 +1397,291 @@
 	status = "okay";
 };
 
+/*
+ * Delegate CPU DDR, LLCC, and L3 interconnect scaling to PMU-driven qcom-aio
+ * devfreq (with standalone SM8250 DDR/LLCC/L3 OPP tables and active-only RPMh
+ * ICC votes so SLEEP_TCS never blocks CXSD/AOSD deep sleep). Delete both
+ * interconnects and operating-points-v2 from CPU nodes so qcom-cpufreq-hw
+ * populates all OPPs and voltages directly from the EPSS hardware LUT for
+ * EAS + pure-MMIO fast_switch.
+ */
+&soc {
+	l3_opp_table: l3-opp-table {
+		compatible = "operating-points-v2";
+
+		opp-300000000 {
+			opp-hz = /bits/ 64 <300000000>;
+			opp-peak-kBps = <9600000>;
+		};
+
+		opp-403200000 {
+			opp-hz = /bits/ 64 <403200000>;
+			opp-peak-kBps = <12902400>;
+		};
+
+		opp-518400000 {
+			opp-hz = /bits/ 64 <518400000>;
+			opp-peak-kBps = <16588800>;
+		};
+
+		opp-614400000 {
+			opp-hz = /bits/ 64 <614400000>;
+			opp-peak-kBps = <19660800>;
+		};
+
+		opp-729600000 {
+			opp-hz = /bits/ 64 <729600000>;
+			opp-peak-kBps = <23347200>;
+		};
+
+		opp-825600000 {
+			opp-hz = /bits/ 64 <825600000>;
+			opp-peak-kBps = <26419200>;
+		};
+
+		opp-921600000 {
+			opp-hz = /bits/ 64 <921600000>;
+			opp-peak-kBps = <29491200>;
+		};
+
+		opp-1017600000 {
+			opp-hz = /bits/ 64 <1017600000>;
+			opp-peak-kBps = <32563200>;
+		};
+
+		opp-1132800000 {
+			opp-hz = /bits/ 64 <1132800000>;
+			opp-peak-kBps = <36249600>;
+		};
+
+		opp-1228800000 {
+			opp-hz = /bits/ 64 <1228800000>;
+			opp-peak-kBps = <39321600>;
+		};
+
+		opp-1324800000 {
+			opp-hz = /bits/ 64 <1324800000>;
+			opp-peak-kBps = <42393600>;
+		};
+
+		opp-1420800000 {
+			opp-hz = /bits/ 64 <1420800000>;
+			opp-peak-kBps = <45465600>;
+		};
+
+		opp-1516800000 {
+			opp-hz = /bits/ 64 <1516800000>;
+			opp-peak-kBps = <48537600>;
+		};
+
+		opp-1612800000 {
+			opp-hz = /bits/ 64 <1612800000>;
+			opp-peak-kBps = <51609600>;
+		};
+	};
+
+	/* Real SM8250 LLCC (SH0) OPP table: 150..1000 MHz x 16B buswidth */
+	llcc_opp_table: llcc-opp-table {
+		compatible = "operating-points-v2";
+
+		opp-2400000 {
+			opp-peak-kBps = <(150 * 16 * 1000)>;
+		};
+
+		opp-4800000 {
+			opp-peak-kBps = <(300 * 16 * 1000)>;
+		};
+
+		opp-7456000 {
+			opp-peak-kBps = <(466 * 16 * 1000)>;
+		};
+
+		opp-9600000 {
+			opp-peak-kBps = <(600 * 16 * 1000)>;
+		};
+
+		opp-12896000 {
+			opp-peak-kBps = <(806 * 16 * 1000)>;
+		};
+
+		opp-14928000 {
+			opp-peak-kBps = <(933 * 16 * 1000)>;
+		};
+
+		opp-16000000 {
+			opp-peak-kBps = <(1000 * 16 * 1000)>;
+		};
+	};
+
+	/* Standalone SM8250 LPDDR5 (MC0) OPP table: 200..2736 MHz x 4B */
+	ddr_opp_table: ddr-opp-table {
+		compatible = "operating-points-v2";
+
+		opp-800000 {
+			opp-peak-kBps = <(200 * 4 * 1000)>;
+		};
+
+		opp-1200000 {
+			opp-peak-kBps = <(300 * 4 * 1000)>;
+		};
+
+		opp-1804000 {
+			opp-peak-kBps = <(451 * 4 * 1000)>;
+		};
+
+		opp-2188000 {
+			opp-peak-kBps = <(547 * 4 * 1000)>;
+		};
+
+		opp-2724000 {
+			opp-peak-kBps = <(681 * 4 * 1000)>;
+		};
+
+		opp-3072000 {
+			opp-peak-kBps = <(768 * 4 * 1000)>;
+		};
+
+		opp-4068000 {
+			opp-peak-kBps = <(1017 * 4 * 1000)>;
+		};
+
+		opp-6220000 {
+			opp-peak-kBps = <(1555 * 4 * 1000)>;
+		};
+
+		opp-7216000 {
+			opp-peak-kBps = <(1804 * 4 * 1000)>;
+		};
+
+		opp-8368000 {
+			opp-peak-kBps = <(2092 * 4 * 1000)>;
+		};
+
+		opp-10944000 {
+			opp-peak-kBps = <(2736 * 4 * 1000)>;
+		};
+	};
+
+	pmu@9091000 {
+		status = "disabled";
+	};
+
+	pmu@90b6400 {
+		status = "disabled";
+	};
+
+	qcom-aio {
+		compatible = "qcom-aio";
+		qcom,qmp = <&aoss_qmp>;
+		qcom,cpu-bus-maps = <&pipa_bus0>, <&pipa_bus4>, <&pipa_bus4>;
+
+		/*
+		 * Kona v2.1 inherits the v2 LPDDR5 memlat and compute maps.
+		 * Merge their upper bounds without interpolating between OPPs.
+		 * CPU kHz, then DDR, LLCC, L3 and compute DDR floor in ICC
+		 * kB/s. Peak widths are respectively 4, 16, 32 and 4 bytes.
+		 * CPU4-6 and CPU7 use identical maps.
+		 */
+		pipa_bus0: bus-map-0 {
+			qcom,core-dev-table =
+				< 300000   800000  2400000  9600000        0>,
+				< 403200  1804000  4800000 12902400        0>,
+				< 518400  1804000  4800000 16588800        0>,
+				< 691200  1804000  4800000 19660800        0>,
+				< 787200  1804000  4800000 26419200        0>,
+				< 883200  2188000  7456000 26419200        0>,
+				<1075200  2188000  7456000 29491200        0>,
+				<1171200  2188000  7456000 32563200        0>,
+				<1344000  3072000  7456000 36249600        0>,
+				<1420800  3072000  7456000 39321600        0>,
+				<1516800  3072000  7456000 42393600        0>,
+				<1612800  4068000  9600000 48537600        0>,
+				<1804800  4068000  9600000 51609600        0>;
+		};
+
+		pipa_bus4: bus-map-4 {
+			qcom,core-dev-table =
+				< 300000   800000  2400000  9600000   800000>,
+				< 710400  1804000  4800000 19660800   800000>,
+				< 825600  2188000  7456000 19660800   800000>,
+				<1056000  3072000  7456000 26419200   800000>,
+				<1171200  4068000  9600000 26419200   800000>,
+				<1286400  4068000  9600000 32563200   800000>,
+				<1478400  6220000 12896000 32563200   800000>,
+				<1670400  6220000 12896000 39321600   800000>,
+				<1862400  6220000 12896000 42393600   800000>,
+				<2054400  7216000 14928000 42393600  4068000>,
+				<2419200  7216000 14928000 48537600  4068000>,
+				<2745600  8368000 16000000 51609600  4068000>,
+				<2841600 10944000 16000000 51609600 10944000>;
+		};
+
+		l3 {
+			compatible = "qcom-aio-domain";
+			qcom-aio,domain = "l3";
+			interconnects = <&epss_l3 MASTER_OSM_L3_APPS
+					 &epss_l3 SLAVE_OSM_L3>;
+			operating-points-v2 = <&l3_opp_table>;
+		};
+
+		llcc {
+			compatible = "qcom-aio-domain";
+			qcom-aio,domain = "llcc";
+			interconnects = <&gem_noc MASTER_AMPSS_M0 QCOM_ICC_TAG_ACTIVE_ONLY
+					 &gem_noc SLAVE_LLCC QCOM_ICC_TAG_ACTIVE_ONLY>;
+			operating-points-v2 = <&llcc_opp_table>;
+		};
+
+		ddr {
+			compatible = "qcom-aio-domain";
+			qcom-aio,domain = "ddr";
+			interconnects = <&mc_virt MASTER_LLCC QCOM_ICC_TAG_ACTIVE_ONLY
+					 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ACTIVE_ONLY>;
+			operating-points-v2 = <&ddr_opp_table>;
+		};
+	};
+};
+
+&cpu0 {
+	/delete-property/ interconnects;
+	/delete-property/ operating-points-v2;
+};
+
+&cpu1 {
+	/delete-property/ interconnects;
+	/delete-property/ operating-points-v2;
+};
+
+&cpu2 {
+	/delete-property/ interconnects;
+	/delete-property/ operating-points-v2;
+};
+
+&cpu3 {
+	/delete-property/ interconnects;
+	/delete-property/ operating-points-v2;
+};
+
+&cpu4 {
+	/delete-property/ interconnects;
+	/delete-property/ operating-points-v2;
+};
+
+&cpu5 {
+	/delete-property/ interconnects;
+	/delete-property/ operating-points-v2;
+};
+
+&cpu6 {
+	/delete-property/ interconnects;
+	/delete-property/ operating-points-v2;
+};
+
+&cpu7 {
+	/delete-property/ interconnects;
+	/delete-property/ operating-points-v2;
+};
+
 #include "sm8250-xiaomi-pipa-display.dtsi"
 #include "sm8250-xiaomi-pipa-touch.dtsi"
 #include "sm8250-xiaomi-pipa-kgsl.dtsi"

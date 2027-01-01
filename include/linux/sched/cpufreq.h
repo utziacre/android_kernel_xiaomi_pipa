@@ -33,6 +33,30 @@ static inline unsigned long map_util_perf(unsigned long util)
 {
 	return util + (util >> 2);
 }
+
+#ifdef CONFIG_ARM_QCOM_AIO_DEVFREQ
+#include <linux/percpu-defs.h>
+/* beta (dimensionless) and beta / ((1 - beta) * f_MHz), both Q20. */
+DECLARE_PER_CPU(u32, qcom_aio_beta_q20);
+DECLARE_PER_CPU(u32, qcom_aio_mem_q20);
+static __always_inline u32 qcom_aio_cpu_stall_ratio_q20(int cpu)
+{
+	return READ_ONCE(per_cpu(qcom_aio_beta_q20, cpu));
+}
+static __always_inline u32 qcom_aio_cpu_mem_stall_q20(int cpu)
+{
+	return READ_ONCE(per_cpu(qcom_aio_mem_q20, cpu));
+}
+#else
+static __always_inline u32 qcom_aio_cpu_stall_ratio_q20(int cpu)
+{
+	return 0;
+}
+static __always_inline u32 qcom_aio_cpu_mem_stall_q20(int cpu)
+{
+	return 0;
+}
+#endif
 #endif /* CONFIG_CPU_FREQ */
 
 #endif /* _LINUX_SCHED_CPUFREQ_H */

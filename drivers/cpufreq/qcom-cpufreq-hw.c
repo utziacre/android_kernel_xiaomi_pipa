@@ -75,6 +75,7 @@ static struct {
 } qcom_cpufreq;
 
 static unsigned long cpu_hw_rate, xo_rate;
+static bool dt_opp_present;
 static bool icc_scaling_enabled;
 
 static int qcom_cpufreq_set_bw(struct cpufreq_policy *policy,
@@ -132,7 +133,7 @@ static int qcom_cpufreq_update_opp(struct device *cpu_dev,
 	int ret;
 
 	/* Skip voltage update if the opp table is not available */
-	if (!icc_scaling_enabled)
+	if (!dt_opp_present)
 		return dev_pm_opp_add(cpu_dev, freq_hz, volt);
 
 	ret = dev_pm_opp_adjust_voltage(cpu_dev, freq_hz, volt, volt, volt);
@@ -268,7 +269,9 @@ static int qcom_cpufreq_hw_read_lut(struct device *cpu_dev,
 	ret = dev_pm_opp_of_add_table(cpu_dev);
 	if (!ret) {
 		/* Disable all opps and cross-validate against LUT later */
-		icc_scaling_enabled = true;
+		dt_opp_present = true;
+		icc_scaling_enabled = of_property_present(cpu_dev->of_node,
+							  "interconnects");
 		for (rate = 0; ; rate++) {
 			opp = dev_pm_opp_find_freq_ceil(cpu_dev, &rate);
 			if (IS_ERR(opp))
@@ -282,6 +285,7 @@ static int qcom_cpufreq_hw_read_lut(struct device *cpu_dev,
 		kfree(table);
 		return ret;
 	} else {
+		dt_opp_present = false;
 		icc_scaling_enabled = false;
 	}
 	policy->fast_switch_possible = true;

@@ -161,6 +161,16 @@ config ARM_SUN8I_A33_MBUS_DEVFREQ
 	  This adds the DEVFREQ driver for the MBUS controller in some
 	  Allwinner sun8i (A33 through H3) and sun50i (A64 and H5) SoCs.
 
+config ARM_QCOM_AIO_DEVFREQ
+	bool "Qualcomm All-In-One (AIO) Memory/Bus DEVFREQ Driver"
+	depends on ARCH_QCOM && ARM64 && ARM_PMUV3 && INTERCONNECT && ANDROID_VENDOR_HOOKS
+	depends on QCOM_AOSS_QMP || !QCOM_AOSS_QMP
+	help
+	  All-in-one PMU-driven DEVFREQ driver for Qualcomm RPMh/ICC SoCs.
+	  Exposes DDR, LLCC, and L3 interconnect domains as native devfreq
+	  devices governed by an event-driven cycle-accounting scaler with
+	  per-CPU PMUv3 sampling, CPU OPP fallback votes and idle quiescing.
+
 source "drivers/devfreq/event/Kconfig"
 
 endif # PM_DEVFREQ

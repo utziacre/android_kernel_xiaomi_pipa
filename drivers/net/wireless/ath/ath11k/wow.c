@@ -900,7 +900,13 @@ int ath11k_wow_op_resume(struct ieee80211_hw *hw)
 	if (smp_load_acquire(&ar->ab->pipa_offline))
 		return 0;
 	if (!ath11k_pipa_pm_enter(ar->ab)) {
-		if (ar->ab->pipa_pm) {
+		if (ar->ab->pipa_pm &&
+		    (test_bit(ATH11K_FLAG_PIPA_RESET_PENDING, &ar->ab->dev_flags) ||
+		     test_bit(ATH11K_FLAG_CRASH_FLUSH, &ar->ab->dev_flags) ||
+		     test_bit(ATH11K_FLAG_RECOVERY, &ar->ab->dev_flags) ||
+		     atomic_read(&ar->ab->reset_count) ||
+		     work_busy(&ar->ab->reset_work) ||
+		     work_busy(&ar->ab->restart_work))) {
 			ieee80211_stop_queues(hw);
 			return 0;
 		}

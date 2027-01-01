@@ -680,13 +680,20 @@ static int parse_xfer_event(struct mhi_controller *mhi_cntrl,
 		unsigned long pm_lock_flags;
 
 		mhi_chan->db_cfg.db_mode = 1;
+		write_unlock_irqrestore(&mhi_chan->lock, flags);
+
+		/* Match canonical pm_lock -> mhi_chan->lock order. */
 		read_lock_irqsave(&mhi_cntrl->pm_lock, pm_lock_flags);
-		if (tre_ring->wp != tre_ring->rp &&
+		read_lock(&mhi_chan->lock);
+		if (mhi_chan->ch_state == MHI_CH_STATE_ENABLED &&
+		    tre_ring->base && tre_ring->ctxt_wp && tre_ring->db_addr &&
+		    tre_ring->wp != tre_ring->rp &&
 		    MHI_DB_ACCESS_VALID(mhi_cntrl)) {
 			mhi_ring_chan_db(mhi_cntrl, mhi_chan);
 		}
+		read_unlock(&mhi_chan->lock);
 		read_unlock_irqrestore(&mhi_cntrl->pm_lock, pm_lock_flags);
-		break;
+		return 0;
 	}
 	case MHI_EV_CC_BAD_TRE:
 	default:
@@ -1204,7 +1211,8 @@ int mhi_gen_tre(struct mhi_controller *mhi_cntrl, struct mhi_chan *mhi_chan,
 	if (mhi_chan->ch_state != MHI_CH_STATE_ENABLED ||
 	    MHI_EVENT_ACCESS_INVALID(mhi_cntrl->pm_state) ||
 	    !mhi_chan->buf_ring.base || !mhi_chan->tre_ring.base ||
-	    !mhi_chan->buf_ring.wp || !mhi_chan->tre_ring.wp) {
+	    !mhi_chan->buf_ring.wp || !mhi_chan->tre_ring.wp ||
+	    !mhi_chan->tre_ring.ctxt_wp || !mhi_chan->tre_ring.db_addr) {
 		ret = -ENODEV;
 		goto out;
 	}

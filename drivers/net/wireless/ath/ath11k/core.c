@@ -2641,6 +2641,10 @@ static void ath11k_core_restart(struct work_struct *work)
 	ret = ath11k_core_reconfigure_on_crash(ab);
 	if (ret) {
 		ath11k_err(ab, "failed to reconfigure driver on crash recovery\n");
+		if (ab->pipa_pm) {
+			clear_bit(ATH11K_FLAG_RECOVERY, &ab->dev_flags);
+			ath11k_pipa_queue_reset(ab);
+		}
 		return;
 	}
 

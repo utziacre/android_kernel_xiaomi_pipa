@@ -44,9 +44,9 @@ static bool handed_off;
 static bool blocked;
 static struct clk_hw *xo;
 static u32 xo_addr;
-static bool allow_handoff = true;
+static bool allow_handoff;
 module_param(allow_handoff, bool, 0600);
-MODULE_PARM_DESC(allow_handoff, "Allow Pipa Wi-Fi PCIe suspend handoff to ADSP");
+MODULE_PARM_DESC(allow_handoff, "Allow Pipa Wi-Fi PCIe suspend handoff to ADSP (experimental on bi_tcxo_ao)");
 
 static int pipa_drv_reply(struct rpmsg_device *rpdev, void *data, int len,
 			  void *priv, u32 src)

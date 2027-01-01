@@ -1594,6 +1594,26 @@ static unsigned int pipa_compute_icl_target(struct pipa_fg *fg,
 				return clamp(pd_ma, (unsigned int)PIPA_ICL_BASE_MA,
 					     cap_ma);
 			}
+		} else if (!ret && val.intval == POWER_SUPPLY_USB_TYPE_C) {
+			union power_supply_propval imax = {};
+
+			if (!pipa_tcpm_report(POWER_SUPPLY_PROP_CURRENT_MAX, &imax) &&
+			    imax.intval >= PIPA_ICL_BASE_MA * 1000) {
+				unsigned int cap_ma = PIPA_ICL_DCP_MAX_MA;
+
+				if (!regmap_read(fg->regmap, SMB5_USBIN_APSD_STATUS,
+						 &apsd_sts) &&
+				    (apsd_sts & BIT(0)) &&
+				    !regmap_read(fg->regmap, SMB5_USBIN_APSD_RESULT,
+						 &apsd_res) &&
+				    (apsd_res & BIT(0)) &&
+				    !(apsd_res & (SMB5_APSD_QC_3P0_BIT | BIT(5) |
+						  BIT(3) | BIT(2))))
+					cap_ma = PIPA_ICL_CDP_MAX_MA;
+				return clamp((unsigned int)(imax.intval / 1000),
+					     (unsigned int)PIPA_ICL_BASE_MA,
+					     cap_ma);
+			}
 		}
 	}
 
@@ -1890,7 +1910,7 @@ static bool pipa_cp_step_locked(struct pipa_fg *fg, int t_cold, int t_hot,
 				dev_info(fg->dev,
 					 "PPS prep aborted: tcpm online=%d (dropped out of PPS)\n",
 					 online.intval);
-				pipa_cp_stop_locked(fg, "tcpm exited pps", 5);
+				pipa_cp_stop_locked(fg, "tcpm exited pps", 30);
 				return false;
 			}
 		}
@@ -2202,17 +2222,18 @@ static void pipa_charging_policy_update(struct pipa_fg *fg)
 	if (ret < 0)
 		vbus_uv = 0;
 
-	if (icl_target_ma <= fg->applied_icl_ma) {
-		next_icl_ma = icl_target_ma;
-	} else {
+	{
 		int vbus_min_uv = (contract_uv >= 8500000) ? 8200000 : 4550000;
 
-		if (vbus_uv < vbus_min_uv) {
-			/* Back off on VBUS droop instead of pushing harder. */
+		if (vbus_uv > 0 && vbus_uv < vbus_min_uv) {
+			/* Always back off on VBUS droop, even once at target ICL. */
 			next_icl_ma = fg->applied_icl_ma >
 				      PIPA_ICL_BASE_MA + PIPA_ICL_STEP_RAMP_MA ?
 				      fg->applied_icl_ma - PIPA_ICL_STEP_RAMP_MA :
 				      PIPA_ICL_BASE_MA;
+			next_icl_ma = min(next_icl_ma, icl_target_ma);
+		} else if (icl_target_ma <= fg->applied_icl_ma) {
+			next_icl_ma = icl_target_ma;
 		} else {
 			next_icl_ma = min(icl_target_ma,
 					  fg->applied_icl_ma +

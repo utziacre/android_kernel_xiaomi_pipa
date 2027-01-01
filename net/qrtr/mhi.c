@@ -213,6 +213,12 @@ static int __maybe_unused qcom_mhi_qrtr_pm_resume_early(struct device *dev)
 	 */
 	if (state == MHI_STATE_M3)
 		return 0;
+	if (state == MHI_STATE_RESET || state == MHI_STATE_SYS_ERR) {
+		dev_warn_ratelimited(dev,
+				     "deferring IPCR transfer prep while MHI is in state %d\n",
+				     state);
+		return 0;
+	}
 
 	rc = mhi_prepare_for_transfer(mhi_dev);
 	if (rc) {

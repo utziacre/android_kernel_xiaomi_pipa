@@ -4,7 +4,6 @@
  */
 
 #include <linux/pm_runtime.h>
-#include <linux/soc/qcom/llcc-qcom.h>
 
 #include "iris_core.h"
 #include "iris_firmware.h"
@@ -19,15 +18,7 @@ void iris_core_deinit(struct iris_core *core)
 
 	mutex_lock(&core->lock);
 	if (core->state != IRIS_CORE_DEINIT) {
-		if (core->llcc_fw_set && core->state != IRIS_CORE_ERROR &&
-		    core->hfi_sys_ops && core->hfi_sys_ops->sys_release_subcaches)
-			core->hfi_sys_ops->sys_release_subcaches(core);
 		iris_fw_unload(core);
-		if (core->llcc_active) {
-			llcc_slice_deactivate(core->llcc_slice);
-			core->llcc_active = false;
-		}
-		core->llcc_fw_set = false;
 
 		if (!ret)
 			iris_vpu_power_off(core);
@@ -81,11 +72,6 @@ int iris_core_init(struct iris_core *core)
 	if (ret)
 		goto error_queue_deinit;
 
-	if (core->llcc_slice && core->hfi_sys_ops &&
-	    core->hfi_sys_ops->sys_set_subcaches &&
-	    !llcc_slice_activate(core->llcc_slice))
-		core->llcc_active = true;
-
 	ret = iris_fw_load(core);
 	if (ret)
 		goto error_power_off;
@@ -111,11 +97,6 @@ int iris_core_init(struct iris_core *core)
 error_unload_fw:
 	iris_fw_unload(core);
 error_power_off:
-	if (core->llcc_active) {
-		llcc_slice_deactivate(core->llcc_slice);
-		core->llcc_active = false;
-	}
-	core->llcc_fw_set = false;
 	iris_vpu_power_off(core);
 error_queue_deinit:
 	iris_hfi_queues_deinit(core);

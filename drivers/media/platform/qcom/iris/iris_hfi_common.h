@@ -110,8 +110,6 @@ struct iris_hfi_sys_ops {
 	int (*sys_image_version)(struct iris_core *core);
 	int (*sys_interframe_powercollapse)(struct iris_core *core);
 	int (*sys_ubwc_config)(struct iris_core *core);
-	int (*sys_set_subcaches)(struct iris_core *core);
-	int (*sys_release_subcaches)(struct iris_core *core);
 	int (*sys_pc_prep)(struct iris_core *core);
 
 	void (*sys_hfi_response_handler)(struct iris_core *core);

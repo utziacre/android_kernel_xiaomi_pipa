@@ -21,8 +21,6 @@
 
 #define HFI_CMD_SYS_INIT				0x10001
 #define HFI_CMD_SYS_PC_PREP				0x10002
-#define HFI_CMD_SYS_SET_RESOURCE			0x10003
-#define HFI_CMD_SYS_RELEASE_RESOURCE			0x10004
 #define HFI_CMD_SYS_SET_PROPERTY			0x10005
 #define HFI_CMD_SYS_GET_PROPERTY			0x10006
 #define HFI_CMD_SYS_SESSION_INIT			0x10007
@@ -109,7 +107,6 @@
 #define HFI_COLOR_FORMAT_YUV420_TP10_UBWC		0xc002
 
 #define HFI_MSG_SYS_INIT				0x20001
-#define HFI_MSG_SYS_RELEASE_RESOURCE			0x20003
 #define HFI_MSG_SYS_SESSION_INIT			0x20006
 #define HFI_MSG_SYS_SESSION_END				0x20007
 #define HFI_MSG_SYS_COV					0x20009
@@ -334,27 +331,6 @@ struct hfi_msg_session_flush_done_pkt {
 
 struct hfi_enable {
 	u32 enable;
-};
-
-#define HFI_RESOURCE_SYSCACHE				0x00000002
-
-struct hfi_resource_subcache_type {
-	u32 size;
-	u32 sc_id;
-};
-
-struct hfi_cmd_sys_set_resource_pkt {
-	struct hfi_pkt_hdr hdr;
-	u32 resource_handle;
-	u32 resource_type;
-	u32 num_entries;
-	struct hfi_resource_subcache_type entries[];
-};
-
-struct hfi_cmd_sys_release_resource_pkt {
-	struct hfi_pkt_hdr hdr;
-	u32 resource_type;
-	u32 resource_handle;
 };
 
 struct hfi_sys_ubwc_config {

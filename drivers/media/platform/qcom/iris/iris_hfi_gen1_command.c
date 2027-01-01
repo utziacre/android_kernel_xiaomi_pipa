@@ -3,7 +3,6 @@
  * Copyright (c) 2022-2024 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
-#include <linux/hash.h>
 #include <linux/soc/qcom/ubwc.h>
 
 #include "iris_hfi_gen1.h"

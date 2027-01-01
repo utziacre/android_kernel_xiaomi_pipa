@@ -4,7 +4,6 @@
  */
 
 #include <linux/pm_runtime.h>
-#include <linux/soc/qcom/llcc-qcom.h>
 
 #include "iris_firmware.h"
 #include "iris_core.h"
@@ -92,12 +91,6 @@ int iris_hfi_core_init(struct iris_core *core)
 	if (ret)
 		return ret;
 
-	if (hfi_ops->sys_set_subcaches) {
-		ret = hfi_ops->sys_set_subcaches(core);
-		if (ret)
-			return ret;
-	}
-
 	if (hfi_ops->sys_ubwc_config)
 		return hfi_ops->sys_ubwc_config(core);
 
@@ -147,11 +140,6 @@ int iris_hfi_pm_suspend(struct iris_core *core)
 	if (ret)
 		goto error;
 
-	if (core->llcc_active) {
-		llcc_slice_deactivate(core->llcc_slice);
-		core->llcc_active = false;
-	}
-	core->llcc_fw_set = false;
 	iris_vpu_power_off(core);
 
 	return 0;
@@ -171,10 +159,6 @@ int iris_hfi_pm_resume(struct iris_core *core)
 	if (ret)
 		goto error;
 
-	if (core->llcc_slice && ops && ops->sys_set_subcaches &&
-	    !llcc_slice_activate(core->llcc_slice))
-		core->llcc_active = true;
-
 	ret = iris_set_hw_state(core, true);
 	if (ret)
 		goto err_power_off;
@@ -191,12 +175,6 @@ int iris_hfi_pm_resume(struct iris_core *core)
 	if (ret)
 		goto err_suspend_hw;
 
-	if (ops->sys_set_subcaches) {
-		ret = ops->sys_set_subcaches(core);
-		if (ret)
-			goto err_suspend_hw;
-	}
-
 	if (ops->sys_ubwc_config) {
 		ret = ops->sys_ubwc_config(core);
 		if (ret)
@@ -208,11 +186,6 @@ int iris_hfi_pm_resume(struct iris_core *core)
 err_suspend_hw:
 	iris_set_hw_state(core, false);
 err_power_off:
-	if (core->llcc_active) {
-		llcc_slice_deactivate(core->llcc_slice);
-		core->llcc_active = false;
-	}
-	core->llcc_fw_set = false;
 	iris_vpu_power_off(core);
 error:
 	core->state = IRIS_CORE_ERROR;

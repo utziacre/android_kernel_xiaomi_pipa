@@ -35,7 +35,6 @@ enum domain_type {
 };
 
 struct qcom_ubwc_cfg_data;
-struct llcc_slice_desc;
 
 /**
  * struct iris_core - holds core parameters valid for all instances
@@ -108,9 +107,6 @@ struct iris_core {
 	const struct iris_firmware_data		*iris_firmware_data;
 	const struct iris_firmware_desc		*iris_firmware_desc;
 	const struct qcom_ubwc_cfg_data		*ubwc_cfg;
-	struct llcc_slice_desc			*llcc_slice;
-	bool					llcc_active;
-	bool					llcc_fw_set;
 	enum iris_core_state			state;
 	dma_addr_t				iface_q_table_daddr;
 	dma_addr_t				sfr_daddr;

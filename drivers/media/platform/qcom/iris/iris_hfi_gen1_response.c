@@ -614,10 +614,6 @@ static const struct iris_hfi_gen1_response_pkt_info pkt_infos[] = {
 	 .pkt_sz = sizeof(struct hfi_msg_session_hdr_pkt),
 	},
 	{
-	 .pkt = HFI_MSG_SYS_RELEASE_RESOURCE,
-	 .pkt_sz = sizeof(struct hfi_pkt_hdr),
-	},
-	{
 	 .pkt = HFI_MSG_SESSION_RELEASE_BUFFERS,
 	 .pkt_sz = sizeof(struct hfi_msg_session_release_buffers_done_pkt),
 	},
@@ -651,8 +647,6 @@ static void iris_hfi_gen1_handle_response(struct iris_core *core, void *response
 	switch (hdr->pkt_type) {
 	case HFI_MSG_SYS_INIT:
 		iris_hfi_gen1_sys_init_done(core, hdr);
-		break;
-	case HFI_MSG_SYS_RELEASE_RESOURCE:
 		break;
 	case HFI_MSG_SYS_PROPERTY_INFO:
 		iris_hfi_gen1_sys_property_info(core, hdr);

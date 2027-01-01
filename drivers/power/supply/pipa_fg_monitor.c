@@ -44,6 +44,44 @@
 #define FG_BATT_INFO_VBATT_LSB_CP	0x1a6
 #define FG_BATT_INFO_IBATT_LSB_CP	0x1a8
 
+/* PM8150B REVID and FG_MEM_IF (base 0x4300) offsets for read-only SRAM access */
+#define PM8150B_REVID_REV4		0x103
+#define PM8150B_V1P0_REV4		0x01
+#define FG_MEM_IF_OFFSET		0x300
+#define FG_MEM_IF_PERPH_TYPE_VAL	0x0d
+#define FG_MEM_IF_MEM_INTF_CFG		0x50
+#define FG_MEM_ACCESS_REQ_BIT		BIT(7)
+#define FG_IACS_SLCT_BIT		BIT(5)
+#define FG_MEM_IF_IMA_CTL		0x51
+#define FG_MEM_ACS_BURST_BIT		BIT(7)
+#define FG_IMA_WR_EN_BIT		BIT(6)
+#define FG_IMA_CTL_MASK			GENMASK(7, 6)
+#define FG_MEM_IF_IMA_OPR_STS		0x54
+#define FG_IACS_RDY_BIT			BIT(1)
+#define FG_MEM_IF_IMA_EXP_STS		0x55
+#define FG_IMA_EXP_ERR_MASK		(BIT(0) | BIT(1) | BIT(3) | BIT(4) | \
+					 BIT(5) | BIT(7))
+#define FG_MEM_IF_IMA_HW_STS		0x56
+#define FG_MEM_IF_FG_BEAT_COUNT		0x57
+#define FG_BEAT_COUNT_MASK		GENMASK(3, 0)
+#define FG_MEM_IF_ADDR_LSB		0x61
+#define FG_MEM_IF_ADDR_MSB		0x62
+#define FG_MEM_IF_RD_DATA0		0x67
+
+#define FG_SRAM_NOM_CAP_WORD		271
+#define FG_SRAM_ACT_BATT_CAP_V1_WORD	285
+#define FG_SRAM_ACT_BATT_CAP_V2_WORD	287
+#define FG_SRAM_CYCLE_COUNT_WORD	291
+#define FG_SRAM_CYCLE_BUCKETS		8
+#define FG_SRAM_CC_SOC_SW_V1_WORD	458
+#define FG_SRAM_CC_SOC_SW_V2_WORD	464
+#define FG_CC_SOC_30BIT			GENMASK(29, 0)
+#define FG_CAP_MIN_MAH			1000
+#define FG_CAP_MAX_MAH			15000
+#define FG_SRAM_RETRY_COUNT		3
+#define FG_SRAM_HEALTH_TTL_MS		60000
+#define FG_SRAM_CC_TTL_MS		10000
+
 /* PM8150B SMB5 status and configuration registers */
 #define SMB5_CHGR_PERPH_TYPE		0x1004
 #define SMB5_CHGR_PERPH_SUBTYPE		0x1005
@@ -184,6 +222,7 @@ struct pipa_fg {
 	struct delayed_work cp_work;
 	int usb_irq;
 	struct mutex policy_lock;
+	struct mutex sram_lock;
 	struct bq2597x_pipa *cp;
 	enum pipa_cp_state cp_state;
 	enum pipa_cp_mode cp_mode;
@@ -196,6 +235,7 @@ struct pipa_fg {
 	unsigned int pps_imax_ma;
 	unsigned int pps_vreq_mv;
 	unsigned int pps_ireq_ma;
+	unsigned long pps_last_req_jiffies;
 	unsigned long cp_cooldown_until;
 	int last_quick_charge_type;
 	bool tcpm_owned;
@@ -203,6 +243,21 @@ struct pipa_fg {
 	bool user_charging_disabled;
 	bool jeita_suspend;
 	bool icl_override_active;
+	bool sram_available;
+	bool sram_is_v1;
+	bool sram_cap_valid;
+	bool sram_cycle_valid;
+	bool sram_cc_valid;
+	unsigned int pmic_rev4;
+	u16 sram_nom_cap_mah;
+	u16 sram_act_cap_mah;
+	u16 sram_cycle_buckets[FG_SRAM_CYCLE_BUCKETS];
+	s32 sram_cc_soc_sw;
+	int cached_charge_full_uah;
+	int cached_cycle_count;
+	int cached_charge_counter_uah;
+	unsigned long sram_health_updated;
+	unsigned long sram_cc_updated;
 	int sw_health;
 	int pd_authentication;
 	int last_chg_temp_mc;
@@ -212,6 +267,7 @@ struct pipa_fg {
 	unsigned int applied_fcc_ma;
 	unsigned int applied_fv_mv;
 	u32 base;
+	u32 mem_if_base;
 };
 
 static bool pipa_tcpm_is_pd(int usb_type)
@@ -284,7 +340,7 @@ static int pipa_apsd_usb_type(struct pipa_fg *fg, int *usb_type)
 	if (ret)
 		return ret;
 
-	if (val & BIT(3))
+	if (val & (SMB5_APSD_QC_3P0_BIT | BIT(5) | BIT(3)))
 		*usb_type = POWER_SUPPLY_USB_TYPE_DCP;
 	else if (val & BIT(2))
 		*usb_type = POWER_SUPPLY_USB_TYPE_CDP;
@@ -311,6 +367,276 @@ static int pipa_fg_sample(struct pipa_fg *fg, u32 reg, u32 copy,
 			return 0;
 	}
 	return -EAGAIN;
+}
+
+static int pipa_fg_ima_wait_ready(struct pipa_fg *fg)
+{
+	unsigned int opr_sts;
+	int ret, tries = 40;
+
+	usleep_range(30, 35);
+	while (tries--) {
+		ret = regmap_read(fg->regmap,
+				  fg->mem_if_base + FG_MEM_IF_IMA_OPR_STS,
+				  &opr_sts);
+		if (ret)
+			return ret;
+		if (opr_sts & FG_IACS_RDY_BIT)
+			return 0;
+		usleep_range(1000, 1500);
+	}
+	return -ETIMEDOUT;
+}
+
+/*
+ * Strictly read-only FG Gen4 SRAM IMA access (2 bytes per word).
+ * Holds sram_lock in caller; always releases MEM_ACCESS_REQ | IACS_SLCT.
+ */
+static int pipa_fg_ima_read_words(struct pipa_fg *fg, u16 word_addr,
+				  u16 *out, unsigned int nwords)
+{
+	unsigned int val, start_beat, end_beat, attempt, i;
+	u8 addr[2], data[2];
+	int ret;
+
+	if (!fg->sram_available)
+		return -ENODEV;
+
+	for (attempt = 0; attempt < FG_SRAM_RETRY_COUNT; attempt++) {
+		for (i = 0; i < 5; i++) {
+			ret = regmap_read(fg->regmap,
+					  fg->mem_if_base + FG_MEM_IF_MEM_INTF_CFG,
+					  &val);
+			if (ret)
+				return ret;
+			if (!(val & FG_MEM_ACCESS_REQ_BIT))
+				break;
+			usleep_range(4000, 4100);
+		}
+		if (i == 5)
+			return -EBUSY;
+
+		ret = regmap_read(fg->regmap,
+				  fg->mem_if_base + FG_MEM_IF_IMA_HW_STS, &val);
+		if (ret)
+			return ret;
+		if ((val & 0x0f) != (val >> 4))
+			return -EIO;
+
+		ret = regmap_read(fg->regmap,
+				  fg->mem_if_base + FG_MEM_IF_IMA_EXP_STS, &val);
+		if (ret)
+			return ret;
+		if (val & FG_IMA_EXP_ERR_MASK)
+			return -EIO;
+
+		ret = regmap_update_bits(fg->regmap,
+					 fg->mem_if_base + FG_MEM_IF_MEM_INTF_CFG,
+					 FG_MEM_ACCESS_REQ_BIT | FG_IACS_SLCT_BIT,
+					 FG_MEM_ACCESS_REQ_BIT | FG_IACS_SLCT_BIT);
+		if (ret)
+			return ret;
+
+		/* Single-word read mode (IMA_WR_EN=0, MEM_ACS_BURST=0). */
+		ret = regmap_update_bits(fg->regmap,
+					 fg->mem_if_base + FG_MEM_IF_IMA_CTL,
+					 FG_IMA_CTL_MASK, 0);
+		if (ret)
+			goto release;
+
+		ret = pipa_fg_ima_wait_ready(fg);
+		if (ret)
+			goto release;
+
+		ret = regmap_read(fg->regmap,
+				  fg->mem_if_base + FG_MEM_IF_FG_BEAT_COUNT,
+				  &start_beat);
+		if (ret)
+			goto release;
+		start_beat &= FG_BEAT_COUNT_MASK;
+
+		for (i = 0; i < nwords; i++) {
+			put_unaligned_le16(word_addr + i, addr);
+			ret = regmap_bulk_write(fg->regmap,
+						fg->mem_if_base + FG_MEM_IF_ADDR_LSB,
+						addr, 2);
+			if (ret)
+				goto release;
+
+			ret = pipa_fg_ima_wait_ready(fg);
+			if (ret)
+				goto release;
+
+			ret = regmap_bulk_read(fg->regmap,
+					       fg->mem_if_base + FG_MEM_IF_RD_DATA0,
+					       data, 2);
+			if (ret)
+				goto release;
+
+			ret = regmap_read(fg->regmap,
+					  fg->mem_if_base + FG_MEM_IF_IMA_EXP_STS,
+					  &val);
+			if (ret)
+				goto release;
+			if (val & FG_IMA_EXP_ERR_MASK) {
+				ret = -EAGAIN;
+				goto release;
+			}
+
+			out[i] = get_unaligned_le16(data);
+		}
+
+		ret = regmap_read(fg->regmap,
+				  fg->mem_if_base + FG_MEM_IF_FG_BEAT_COUNT,
+				  &end_beat);
+		if (ret)
+			goto release;
+		end_beat &= FG_BEAT_COUNT_MASK;
+
+		if (start_beat != end_beat)
+			ret = -EAGAIN;
+
+release:
+		regmap_update_bits(fg->regmap,
+				   fg->mem_if_base + FG_MEM_IF_MEM_INTF_CFG,
+				   FG_MEM_ACCESS_REQ_BIT | FG_IACS_SLCT_BIT, 0);
+		if (ret != -EAGAIN)
+			return ret;
+	}
+
+	return -EAGAIN;
+}
+
+static bool pipa_fg_cap_mah_valid(u16 mah)
+{
+	return mah >= FG_CAP_MIN_MAH && mah <= FG_CAP_MAX_MAH;
+}
+
+static void pipa_fg_sram_refresh(struct pipa_fg *fg, bool force)
+{
+	u16 act_word, cc_word, word, cc_words[2];
+	u16 buckets[FG_SRAM_CYCLE_BUCKETS];
+	bool do_health, do_cc;
+	int full_uah, ret, i;
+	unsigned int sum = 0;
+	bool all_ffff = true;
+	u8 soc_sample;
+	s32 cc_soc;
+
+	if (!fg->sram_available)
+		return;
+
+	do_health = force || !fg->sram_health_updated ||
+		    time_after_eq(jiffies,
+				  fg->sram_health_updated +
+				  msecs_to_jiffies(FG_SRAM_HEALTH_TTL_MS));
+	do_cc = force || do_health || !fg->sram_cc_updated ||
+		time_after_eq(jiffies,
+			      fg->sram_cc_updated +
+			      msecs_to_jiffies(FG_SRAM_CC_TTL_MS));
+	if (!do_health && !do_cc)
+		return;
+
+	act_word = fg->sram_is_v1 ? FG_SRAM_ACT_BATT_CAP_V1_WORD :
+				    FG_SRAM_ACT_BATT_CAP_V2_WORD;
+	cc_word = fg->sram_is_v1 ? FG_SRAM_CC_SOC_SW_V1_WORD :
+				   FG_SRAM_CC_SOC_SW_V2_WORD;
+
+	mutex_lock(&fg->sram_lock);
+
+	if (do_health) {
+		fg->sram_health_updated = jiffies;
+
+		ret = pipa_fg_ima_read_words(fg, FG_SRAM_NOM_CAP_WORD, &word, 1);
+		if (!ret)
+			fg->sram_nom_cap_mah = word;
+		else
+			dev_warn_ratelimited(fg->dev,
+					     "FG SRAM nom_cap read failed: %d\n",
+					     ret);
+
+		ret = pipa_fg_ima_read_words(fg, act_word, &word, 1);
+		if (!ret) {
+			fg->sram_act_cap_mah = word;
+			if (pipa_fg_cap_mah_valid(word)) {
+				fg->sram_cap_valid = true;
+				WRITE_ONCE(fg->cached_charge_full_uah,
+					   (int)word * 1000);
+			} else if (pipa_fg_cap_mah_valid(fg->sram_nom_cap_mah)) {
+				fg->sram_cap_valid = false;
+				WRITE_ONCE(fg->cached_charge_full_uah,
+					   (int)fg->sram_nom_cap_mah * 1000);
+			}
+		} else {
+			dev_warn_ratelimited(fg->dev,
+					     "FG SRAM act_cap read failed: %d\n",
+					     ret);
+		}
+
+		for (i = 0; i < FG_SRAM_CYCLE_BUCKETS; i++) {
+			ret = pipa_fg_ima_read_words(fg,
+						     FG_SRAM_CYCLE_COUNT_WORD + i,
+						     &buckets[i], 1);
+			if (ret)
+				break;
+			if (buckets[i] != 0xffff)
+				all_ffff = false;
+			sum += buckets[i];
+		}
+		if (!ret && !all_ffff) {
+			memcpy(fg->sram_cycle_buckets, buckets, sizeof(buckets));
+			fg->sram_cycle_valid = true;
+			/* Normalize across 8 SOC buckets to match fg-alg.c. */
+			WRITE_ONCE(fg->cached_cycle_count,
+				   sum / FG_SRAM_CYCLE_BUCKETS);
+		} else if (ret) {
+			dev_warn_ratelimited(fg->dev,
+					     "FG SRAM cycle_count[%d] read failed: %d\n",
+					     i, ret);
+		}
+	}
+
+	full_uah = READ_ONCE(fg->cached_charge_full_uah);
+	if (full_uah <= 0)
+		full_uah = PIPA_BATT_DESIGN_UAH;
+
+	if (do_cc) {
+		fg->sram_cc_updated = jiffies;
+		ret = pipa_fg_ima_read_words(fg, cc_word, cc_words, 2);
+		if (!ret) {
+			cc_soc = (s32)((u32)cc_words[0] |
+				       ((u32)cc_words[1] << 16));
+			fg->sram_cc_soc_sw = cc_soc;
+			if (cc_soc >= 0 &&
+			    cc_soc <= (s32)(FG_CC_SOC_30BIT +
+					    (FG_CC_SOC_30BIT >> 4))) {
+				s64 counter = div_s64((s64)cc_soc * full_uah,
+						      FG_CC_SOC_30BIT);
+
+				fg->sram_cc_valid = true;
+				WRITE_ONCE(fg->cached_charge_counter_uah,
+					   (int)clamp_t(s64, counter, 0, full_uah));
+			} else {
+				fg->sram_cc_valid = false;
+			}
+		} else {
+			fg->sram_cc_valid = false;
+			dev_warn_ratelimited(fg->dev,
+					     "FG SRAM cc_soc_sw read failed: %d\n",
+					     ret);
+		}
+
+		if (!fg->sram_cc_valid &&
+		    !pipa_fg_sample(fg, FG_BATT_SOC_MONOTONIC,
+				    FG_BATT_SOC_MONOTONIC_CP, 1, &soc_sample)) {
+			int soc_pct = DIV_ROUND_CLOSEST(soc_sample * 100, 255);
+
+			WRITE_ONCE(fg->cached_charge_counter_uah,
+				   (int)div_s64((s64)soc_pct * full_uah, 100));
+		}
+	}
+
+	mutex_unlock(&fg->sram_lock);
 }
 
 static int pipa_usb_get_property(struct power_supply *psy,
@@ -419,6 +745,8 @@ static int pipa_usb_get_property(struct power_supply *psy,
 	}
 }
 
+static void pipa_quick_charge_notify(struct pipa_fg *fg);
+
 static ssize_t real_type_show(struct device *dev, struct device_attribute *attr,
 			      char *buf)
 {
@@ -497,6 +825,10 @@ static ssize_t pd_authentication_store(struct device *dev,
 		WRITE_ONCE(fg->pd_authentication, val);
 		dev_info(fg->dev, "pd_authentication=%d\n", val);
 		power_supply_changed(psy);
+		pipa_quick_charge_notify(fg);
+		if (val)
+			mod_delayed_work(system_freezable_wq, &fg->poll_work,
+					 msecs_to_jiffies(250));
 	}
 	return count;
 }
@@ -681,8 +1013,14 @@ static bool pipa_pd_regs_safe(struct pipa_fg *fg)
 	for (i = 0; i < ARRAY_SIZE(checks); i++) {
 		if (regmap_read(fg->regmap, checks[i].reg, &val))
 			return false;
-		if ((val & checks[i].mask) != checks[i].val)
+		if ((val & checks[i].mask) != checks[i].val) {
+			dev_warn_ratelimited(fg->dev,
+					     "PD reg check blocked: reg=%#x mask=%#x got=%#x want=%#x\n",
+					     checks[i].reg, checks[i].mask,
+					     val & checks[i].mask,
+					     checks[i].val);
 			return false;
+		}
 	}
 	return true;
 }
@@ -836,13 +1174,20 @@ static int pipa_fg_get_property(struct power_supply *psy,
 				       1000);
 		return 0;
 
+	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
+		val->intval = READ_ONCE(fg->cached_charge_counter_uah);
+		return 0;
+
 	case POWER_SUPPLY_PROP_CHARGE_FULL:
+		val->intval = READ_ONCE(fg->cached_charge_full_uah);
+		return 0;
+
 	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
 		val->intval = PIPA_BATT_DESIGN_UAH;
 		return 0;
 
 	case POWER_SUPPLY_PROP_CYCLE_COUNT:
-		val->intval = 0;
+		val->intval = READ_ONCE(fg->cached_cycle_count);
 		return 0;
 
 	case POWER_SUPPLY_PROP_TECHNOLOGY:
@@ -935,6 +1280,7 @@ static enum power_supply_property pipa_fg_properties[] = {
 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
 	POWER_SUPPLY_PROP_CURRENT_NOW,
 	POWER_SUPPLY_PROP_TEMP,
+	POWER_SUPPLY_PROP_CHARGE_COUNTER,
 	POWER_SUPPLY_PROP_CHARGE_FULL,
 	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
 	POWER_SUPPLY_PROP_CYCLE_COUNT,
@@ -1129,11 +1475,51 @@ static ssize_t cp_status_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(cp_status);
 
+static ssize_t fg_sram_health_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	struct pipa_fg *fg = dev_get_drvdata(dev);
+	u16 buckets[FG_SRAM_CYCLE_BUCKETS];
+	u16 nom_mah, act_mah;
+	bool avail, is_v1, cap_valid, cycle_valid, cc_valid;
+	unsigned int rev4;
+	int full_uah, cc_uah, cycles, i, len;
+	s32 cc_soc;
+
+	mutex_lock(&fg->sram_lock);
+	avail = fg->sram_available;
+	is_v1 = fg->sram_is_v1;
+	rev4 = fg->pmic_rev4;
+	cap_valid = fg->sram_cap_valid;
+	cycle_valid = fg->sram_cycle_valid;
+	cc_valid = fg->sram_cc_valid;
+	nom_mah = fg->sram_nom_cap_mah;
+	act_mah = fg->sram_act_cap_mah;
+	cc_soc = fg->sram_cc_soc_sw;
+	full_uah = fg->cached_charge_full_uah;
+	cc_uah = fg->cached_charge_counter_uah;
+	cycles = fg->cached_cycle_count;
+	memcpy(buckets, fg->sram_cycle_buckets, sizeof(buckets));
+	mutex_unlock(&fg->sram_lock);
+
+	len = sysfs_emit(buf,
+			 "avail=%u rev4=%#x map=%s cap_valid=%u nom_mah=%u act_mah=%u charge_full_uah=%d cc_valid=%u cc_soc_sw=%d charge_counter_uah=%d cycle_valid=%u cycle_count=%d buckets=",
+			 avail, rev4, is_v1 ? "v1" : "v2", cap_valid,
+			 nom_mah, act_mah, full_uah, cc_valid, cc_soc, cc_uah,
+			 cycle_valid, cycles);
+	for (i = 0; i < FG_SRAM_CYCLE_BUCKETS; i++)
+		len += sysfs_emit_at(buf, len, "%s%u", i ? "," : "", buckets[i]);
+	len += sysfs_emit_at(buf, len, "\n");
+	return len;
+}
+static DEVICE_ATTR_RO(fg_sram_health);
+
 static struct attribute *pipa_fg_attrs[] = {
 	&dev_attr_charge_temperatures.attr,
 	&dev_attr_charging_control.attr,
 	&dev_attr_cp_enabled.attr,
 	&dev_attr_cp_status.attr,
+	&dev_attr_fg_sram_health.attr,
 	&dev_attr_smb5_snapshot.attr,
 	NULL,
 };
@@ -1214,7 +1600,7 @@ static unsigned int pipa_compute_icl_target(struct pipa_fg *fg,
 	if (!regmap_read(fg->regmap, SMB5_USBIN_APSD_STATUS, &apsd_sts) &&
 	    (apsd_sts & BIT(0)) &&
 	    !regmap_read(fg->regmap, SMB5_USBIN_APSD_RESULT, &apsd_res)) {
-		if (apsd_res & BIT(3))
+		if (apsd_res & (SMB5_APSD_QC_3P0_BIT | BIT(5) | BIT(3)))
 			return PIPA_ICL_DCP_MAX_MA;
 		if (apsd_res & BIT(2))
 			return PIPA_ICL_CDP_MAX_MA;
@@ -1357,8 +1743,13 @@ static bool pipa_cp_step_locked(struct pipa_fg *fg, int t_cold, int t_hot,
 			return false;
 		if (fg->user_fcc_max_ua && fg->user_fcc_max_ua < 2500000)
 			return false;
-		if (bq2597x_pipa_get_telemetry(fg->cp, &t) || t.tdie_dc >= 1000)
+		if (bq2597x_pipa_get_telemetry(fg->cp, &t) || t.tdie_dc >= 1000) {
+			if (READ_ONCE(fg->pd_authentication))
+				dev_warn_ratelimited(fg->dev,
+						     "PPS skip: cp telemetry unavailable or hot (tdie=%d)\n",
+						     t.tdie_dc);
 			return false;
+		}
 
 		if (fg->tcpm_owned &&
 		    !pipa_tcpm_report(POWER_SUPPLY_PROP_USB_TYPE, &usb_type)) {
@@ -1368,6 +1759,11 @@ static bool pipa_cp_step_locked(struct pipa_fg *fg, int t_cold, int t_hot,
 			else if (!pipa_tcpm_is_pd(usb_type.intval) &&
 				 pipa_apsd_is_qc3(fg))
 				is_qc3 = true;
+			else if (READ_ONCE(fg->pd_authentication))
+				dev_info_ratelimited(fg->dev,
+						     "PPS skip: usb_type=%d vbatt=%dmV soc=%d%%\n",
+						     usb_type.intval, vbatt_mv,
+						     soc.intval);
 		} else if (!fg->tcpm_owned && pipa_apsd_is_qc3(fg)) {
 			is_qc3 = true;
 		}
@@ -1378,15 +1774,25 @@ static bool pipa_cp_step_locked(struct pipa_fg *fg, int t_cold, int t_hot,
 		bq2597x_pipa_clear_faults(fg->cp);
 
 		if (is_pps) {
+			int pps_ret;
+
 			/* Activate USB-PD PPS (2 = TCPM_PSY_PPS_ONLINE) */
-			if (pipa_tcpm_set_prop(POWER_SUPPLY_PROP_ONLINE, 2)) {
-				fg->cp_cooldown_until = jiffies + 30 * HZ;
+			pps_ret = pipa_tcpm_set_prop(POWER_SUPPLY_PROP_ONLINE, 2);
+			if (pps_ret) {
+				dev_warn_ratelimited(fg->dev,
+						     "PPS activate failed: ret=%d\n",
+						     pps_ret);
+				fg->cp_cooldown_until = jiffies +
+					(pps_ret == -EAGAIN ? 2 : 30) * HZ;
 				return false;
 			}
 
 			if (pipa_tcpm_report(POWER_SUPPLY_PROP_VOLTAGE_MAX, &vmax) ||
 			    pipa_tcpm_report(POWER_SUPPLY_PROP_CURRENT_MAX, &imax) ||
 			    vmax.intval < 9000000 || imax.intval < 2000000) {
+				dev_warn_ratelimited(fg->dev,
+						     "PPS caps rejected: vmax=%d imax=%d\n",
+						     vmax.intval, imax.intval);
 				pipa_tcpm_set_prop(POWER_SUPPLY_PROP_ONLINE, 1);
 				fg->cp_cooldown_until = jiffies + 60 * HZ;
 				return false;
@@ -1404,15 +1810,29 @@ static bool pipa_cp_step_locked(struct pipa_fg *fg, int t_cold, int t_hot,
 			pipa_smb5_set_charging_en(fg, false);
 			pipa_smb5_reset_icl(fg);
 
-			if (pipa_tcpm_set_prop(POWER_SUPPLY_PROP_CURRENT_NOW,
-					       fg->pps_ireq_ma * 1000) ||
-			    pipa_tcpm_set_prop(POWER_SUPPLY_PROP_VOLTAGE_NOW,
-					       fg->pps_vreq_mv * 1000)) {
+			pps_ret = pipa_tcpm_set_prop(POWER_SUPPLY_PROP_VOLTAGE_NOW,
+						     fg->pps_vreq_mv * 1000);
+			if (!pps_ret) {
+				union power_supply_propval cur_now = {};
+
+				if (pipa_tcpm_report(POWER_SUPPLY_PROP_CURRENT_NOW,
+						     &cur_now) ||
+				    cur_now.intval != (int)(fg->pps_ireq_ma * 1000))
+					pps_ret = pipa_tcpm_set_prop(
+						POWER_SUPPLY_PROP_CURRENT_NOW,
+						fg->pps_ireq_ma * 1000);
+			}
+			if (pps_ret) {
+				dev_warn_ratelimited(fg->dev,
+						     "PPS request failed: ret=%d vreq=%umV ireq=%umA\n",
+						     pps_ret, fg->pps_vreq_mv,
+						     fg->pps_ireq_ma);
 				pipa_tcpm_set_prop(POWER_SUPPLY_PROP_ONLINE, 1);
 				fg->cp_cooldown_until = jiffies + 30 * HZ;
 				return false;
 			}
 
+			fg->pps_last_req_jiffies = jiffies;
 			fg->cp_mode = PIPA_CP_MODE_PPS;
 			dev_info(fg->dev,
 				 "PPS prep: vendor=%s vbat=%dmV vreq=%umV ireq=%umA (max %umV/%umA)\n",
@@ -1462,6 +1882,18 @@ static bool pipa_cp_step_locked(struct pipa_fg *fg, int t_cold, int t_hot,
 	}
 
 	if (fg->cp_state == PIPA_CP_PREP) {
+		if (fg->cp_mode == PIPA_CP_MODE_PPS) {
+			union power_supply_propval online = {};
+
+			if (pipa_tcpm_report(POWER_SUPPLY_PROP_ONLINE, &online) ||
+			    online.intval != 2) {
+				dev_info(fg->dev,
+					 "PPS prep aborted: tcpm online=%d (dropped out of PPS)\n",
+					 online.intval);
+				pipa_cp_stop_locked(fg, "tcpm exited pps", 5);
+				return false;
+			}
+		}
 		fg->cp_prep_ticks++;
 		if (!t.vbus_err_hi && !t.vbus_err_lo &&
 		    t.vbus_mv >= 2 * vbatt_mv + 60 &&
@@ -1497,7 +1929,11 @@ static bool pipa_cp_step_locked(struct pipa_fg *fg, int t_cold, int t_hot,
 			return true;
 		}
 
-		if (fg->cp_prep_ticks >= 4) {
+		if (fg->cp_prep_ticks >= 8) {
+			dev_warn(fg->dev,
+				 "PPS settle timeout: vbus=%dmV vbat=%dmV vreq=%umV err_lo=%d err_hi=%d\n",
+				 t.vbus_mv, vbatt_mv, fg->pps_vreq_mv,
+				 t.vbus_err_lo, t.vbus_err_hi);
 			pipa_cp_stop_locked(fg, "vbus settle timeout", 60);
 			return false;
 		}
@@ -1510,7 +1946,10 @@ static bool pipa_cp_step_locked(struct pipa_fg *fg, int t_cold, int t_hot,
 		return false;
 	}
 
-	bq2597x_pipa_kick_wdt(fg->cp);
+	if (bq2597x_pipa_kick_wdt(fg->cp)) {
+		pipa_cp_stop_locked(fg, "wdt kick failed", 60);
+		return false;
+	}
 
 	if (vbatt_mv >= PIPA_CP_TAPER_VBAT_MV && t.ibus_ma < PIPA_CP_TAPER_IBUS_MA) {
 		if (++fg->cp_taper_ticks >= PIPA_CP_TAPER_TICKS) {
@@ -1576,10 +2015,18 @@ static bool pipa_cp_step_locked(struct pipa_fg *fg, int t_cold, int t_hot,
 		next_vreq = min(fg->pps_vreq_mv + 20, fg->pps_vmax_mv);
 	}
 
-	if (next_vreq != fg->pps_vreq_mv) {
+	if (next_vreq != fg->pps_vreq_mv ||
+	    time_after_eq(jiffies, fg->pps_last_req_jiffies + msecs_to_jiffies(4000))) {
+		/*
+		 * USB PD 3.0 requires the sink to refresh PPS Request before
+		 * tPPSRequest (10 s) expires, otherwise the charger sends a
+		 * Hard Reset and drops out of PPS.
+		 */
 		if (!pipa_tcpm_set_prop(POWER_SUPPLY_PROP_VOLTAGE_NOW,
-					next_vreq * 1000))
+					next_vreq * 1000)) {
 			fg->pps_vreq_mv = next_vreq;
+			fg->pps_last_req_jiffies = jiffies;
+		}
 	}
 
 	pipa_smb5_set_charging_en(fg, false);
@@ -1802,11 +2249,23 @@ static int pipa_quick_charge_type(struct pipa_fg *fg)
 	    val.intval != POWER_SUPPLY_HEALTH_COOL &&
 	    val.intval != POWER_SUPPLY_HEALTH_WARM)
 		return 0;
-	if (READ_ONCE(fg->cp_state) == PIPA_CP_ACTIVE)
-		return 2;
 	ret = pipa_usb_get_property(fg->usb, POWER_SUPPLY_PROP_USB_TYPE, &val);
 	if (ret)
 		return ret;
+	if (pipa_tcpm_is_pd(val.intval) && READ_ONCE(fg->pd_authentication)) {
+		union power_supply_propval vmax = {}, imax = {};
+		u64 mw = 0;
+
+		if (fg->tcpm_owned &&
+		    !pipa_tcpm_report(POWER_SUPPLY_PROP_VOLTAGE_MAX, &vmax) &&
+		    !pipa_tcpm_report(POWER_SUPPLY_PROP_CURRENT_MAX, &imax) &&
+		    vmax.intval > 0 && imax.intval > 0)
+			mw = div_u64((u64)vmax.intval * (u64)imax.intval, 1000000000ULL);
+		/* 3 = QUICK_CHARGE_TURBE, 4 = QUICK_CHARGE_SUPER (>= 50W) */
+		return mw >= 50000 ? 4 : 3;
+	}
+	if (READ_ONCE(fg->cp_state) == PIPA_CP_ACTIVE)
+		return 2;
 	return pipa_tcpm_is_pd(val.intval) ? 1 : 0;
 }
 
@@ -1877,6 +2336,7 @@ static void pipa_fg_poll_common(struct pipa_fg *fg)
 	enum pipa_cp_state cp_state;
 	unsigned int interval_ms;
 
+	pipa_fg_sram_refresh(fg, false);
 	pipa_charging_policy_update(fg);
 	pipa_quick_charge_notify(fg);
 	power_supply_changed(fg->psy);
@@ -1970,6 +2430,18 @@ static void pipa_fg_log_initial_state(struct pipa_fg *fg)
 		 soc.intval, vbatt.intval, ibatt.intval, temp.intval,
 		 3600000 + fv * 10000, fcc * 50000, icl * 50000,
 		 chg_en, allow, fsw);
+	if (fg->sram_available)
+		dev_info(fg->dev,
+			 "FG SRAM health (rev4=%#x %s): nom=%umAh act=%umAh full=%duAh cc=%duAh cycles=%d [%u,%u,%u,%u,%u,%u,%u,%u]\n",
+			 fg->pmic_rev4, fg->sram_is_v1 ? "v1" : "v2",
+			 fg->sram_nom_cap_mah, fg->sram_act_cap_mah,
+			 fg->cached_charge_full_uah,
+			 fg->cached_charge_counter_uah,
+			 fg->cached_cycle_count,
+			 fg->sram_cycle_buckets[0], fg->sram_cycle_buckets[1],
+			 fg->sram_cycle_buckets[2], fg->sram_cycle_buckets[3],
+			 fg->sram_cycle_buckets[4], fg->sram_cycle_buckets[5],
+			 fg->sram_cycle_buckets[6], fg->sram_cycle_buckets[7]);
 }
 
 static int pipa_fg_probe(struct platform_device *pdev)
@@ -1993,7 +2465,9 @@ static int pipa_fg_probe(struct platform_device *pdev)
 	fg->cp_enabled = true;
 	fg->sw_health = POWER_SUPPLY_HEALTH_GOOD;
 	fg->applied_icl_ma = PIPA_ICL_BASE_MA;
+	fg->cached_charge_full_uah = PIPA_BATT_DESIGN_UAH;
 	mutex_init(&fg->policy_lock);
+	mutex_init(&fg->sram_lock);
 	platform_set_drvdata(pdev, fg);
 
 	typec = of_find_compatible_node(NULL, NULL, "qcom,pm8150b-typec");
@@ -2018,6 +2492,17 @@ static int pipa_fg_probe(struct platform_device *pdev)
 		return dev_err_probe(&pdev->dev, -ENODEV,
 				     "Unexpected FG peripheral %#x/%#x\n",
 				     type, subtype);
+
+	fg->mem_if_base = fg->base + FG_MEM_IF_OFFSET;
+	if (!regmap_read(fg->regmap, PM8150B_REVID_REV4, &fg->pmic_rev4))
+		fg->sram_is_v1 = (fg->pmic_rev4 == PM8150B_V1P0_REV4);
+	if (!regmap_read(fg->regmap, fg->mem_if_base + FG_PERPH_TYPE, &type) &&
+	    type == FG_MEM_IF_PERPH_TYPE_VAL)
+		fg->sram_available = true;
+	else
+		dev_warn(&pdev->dev,
+			 "FG MEM_IF unavailable at %#x (type=%#x); using design capacity fallback\n",
+			 fg->mem_if_base, type);
 
 	ret = regmap_read(fg->regmap, SMB5_CHGR_PERPH_TYPE, &type);
 	if (ret)
@@ -2090,6 +2575,7 @@ static int pipa_fg_probe(struct platform_device *pdev)
 
 	fg->usb_irq = irq;
 	enable_irq_wake(irq);
+	pipa_fg_sram_refresh(fg, true);
 	pipa_charging_policy_update(fg);
 	queue_delayed_work(system_freezable_wq, &fg->poll_work,
 			   msecs_to_jiffies(2000));
@@ -2097,6 +2583,18 @@ static int pipa_fg_probe(struct platform_device *pdev)
 	pipa_fg_log_initial_state(fg);
 	return 0;
 }
+
+static int pipa_fg_resume(struct device *dev)
+{
+	struct pipa_fg *fg = dev_get_drvdata(dev);
+
+	mod_delayed_work(system_freezable_wq, &fg->poll_work, 0);
+	return 0;
+}
+
+static const struct dev_pm_ops pipa_fg_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(NULL, pipa_fg_resume)
+};
 
 static const struct of_device_id pipa_fg_match[] = {
 	{ .compatible = "xiaomi,pipa-pm8150b-fg-monitor" },
@@ -2110,6 +2608,7 @@ static struct platform_driver pipa_fg_driver = {
 		.name = "pipa-fg-monitor",
 		.dev_groups = pipa_fg_groups,
 		.of_match_table = pipa_fg_match,
+		.pm = pm_sleep_ptr(&pipa_fg_pm_ops),
 	},
 };
 module_platform_driver(pipa_fg_driver);

@@ -61,6 +61,7 @@
 #define BQ2597X_TSBAT_DIS_BIT		BIT(1)
 #define BQ2597X_TDIE_DIS_BIT		BIT(0)
 
+#define BQ2597X_REG_RST_BIT		BIT(7)
 #define BQ2597X_WDT_DIS_BIT		BIT(2)
 #define BQ2597X_WDT_TIME_MASK		GENMASK(1, 0)
 #define BQ2597X_WDT_5S			2
@@ -436,14 +437,20 @@ int bq2597x_pipa_set_enable(struct bq2597x_pipa *cp, bool enable)
 
 	mutex_lock(&cp->lock);
 	if (enable) {
+		unsigned int ctrl = 0;
+
 		ret = bq2597x_configure_protections(cp);
 		if (ret)
 			goto out;
 
-		/* Enable 5s hardware watchdog while charge pump is switching */
-		ret = regmap_update_bits(cp->regmap, BQ2597X_REG_CONTROL,
-					 BQ2597X_WDT_DIS_BIT | BQ2597X_WDT_TIME_MASK,
-					 BQ2597X_WDT_5S);
+		/* Enable 5s hardware watchdog unconditionally (never skip write) */
+		ret = regmap_read(cp->regmap, BQ2597X_REG_CONTROL, &ctrl);
+		if (ret)
+			goto out;
+		ctrl &= ~(BQ2597X_REG_RST_BIT | BQ2597X_WDT_DIS_BIT |
+			  BQ2597X_WDT_TIME_MASK);
+		ctrl |= BQ2597X_WDT_5S;
+		ret = regmap_write(cp->regmap, BQ2597X_REG_CONTROL, ctrl);
 		if (ret)
 			goto out;
 
@@ -468,16 +475,28 @@ EXPORT_SYMBOL_GPL(bq2597x_pipa_set_enable);
 
 int bq2597x_pipa_kick_wdt(struct bq2597x_pipa *cp)
 {
+	unsigned int ctrl = 0;
 	int ret = 0;
 
 	if (!cp)
 		return -ENODEV;
 
 	mutex_lock(&cp->lock);
-	if (cp->enabled)
-		ret = regmap_update_bits(cp->regmap, BQ2597X_REG_CONTROL,
-					 BQ2597X_WDT_DIS_BIT | BQ2597X_WDT_TIME_MASK,
-					 BQ2597X_WDT_5S);
+	if (cp->enabled) {
+		/*
+		 * Always issue an actual I2C write; regmap_update_bits() skips
+		 * unchanged values, which lets the 5s hardware watchdog expire
+		 * and shut down the charge pump.
+		 */
+		ret = regmap_read(cp->regmap, BQ2597X_REG_CONTROL, &ctrl);
+		if (!ret) {
+			ctrl &= ~(BQ2597X_REG_RST_BIT | BQ2597X_WDT_DIS_BIT |
+				  BQ2597X_WDT_TIME_MASK);
+			ctrl |= BQ2597X_WDT_5S;
+			ret = regmap_write(cp->regmap, BQ2597X_REG_CONTROL,
+					   ctrl);
+		}
+	}
 	mutex_unlock(&cp->lock);
 	return ret;
 }
@@ -491,6 +510,7 @@ void bq2597x_pipa_clear_faults(struct bq2597x_pipa *cp)
 		return;
 
 	mutex_lock(&cp->lock);
+	regmap_read(cp->regmap, BQ2597X_REG_CONTROL, &dummy);
 	regmap_read(cp->regmap, BQ2597X_REG_INT_FLAG, &dummy);
 	regmap_read(cp->regmap, BQ2597X_REG_FLT_FLAG, &dummy);
 	regmap_read(cp->regmap, BQ2597X_REG_CONVERTER_STAT, &dummy);

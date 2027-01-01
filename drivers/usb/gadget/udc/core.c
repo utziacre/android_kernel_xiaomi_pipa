@@ -1418,9 +1418,11 @@ int usb_add_gadget(struct usb_gadget *gadget)
 	udc->dev.groups = usb_udc_attr_groups;
 	udc->dev.parent = gadget->dev.parent;
 	if (of_machine_is_compatible("xiaomi,pipa") &&
-	    !strcmp(kobject_name(&gadget->dev.parent->kobj), "a600000.usb")) {
+	    (!strcmp(kobject_name(&gadget->dev.parent->kobj), "a600000.usb") ||
+	     !strcmp(kobject_name(&gadget->dev.parent->kobj), "a6f8800.usb"))) {
 		ret = dev_set_name(&udc->dev, "a600000.dwc3");
-		pr_info("pipa-usb: UDC name a600000.dwc3\n");
+		pr_info("pipa-usb: UDC name a600000.dwc3 (from %s)\n",
+			kobject_name(&gadget->dev.parent->kobj));
 	} else {
 		ret = dev_set_name(&udc->dev, "%s",
 				kobject_name(&gadget->dev.parent->kobj));

@@ -161,6 +161,7 @@
 struct pmic_typec_port_irq_data {
 	int				virq;
 	int				irq;
+	bool				wake_enabled;
 	struct pmic_typec_port		*pmic_typec_port;
 };
 
@@ -679,8 +680,17 @@ static int qcom_pmic_typec_port_start(struct pmic_typec *tcpm,
 
 	pmic_typec_port->tcpm_port = tcpm_port;
 
-	for (i = 0; i < pmic_typec_port->nr_irqs; i++)
-		enable_irq(pmic_typec_port->irq_data[i].irq);
+	for (i = 0; i < pmic_typec_port->nr_irqs; i++) {
+		struct pmic_typec_port_irq_data *id = &pmic_typec_port->irq_data[i];
+
+		enable_irq(id->irq);
+		if (id->virq == PMIC_TYPEC_VBUS_IRQ ||
+		    id->virq == PMIC_TYPEC_CC_STATE_IRQ ||
+		    id->virq == PMIC_TYPEC_ATTACH_DETACH_IRQ) {
+			if (!enable_irq_wake(id->irq))
+				id->wake_enabled = true;
+		}
+	}
 
 done:
 	if (ret)
@@ -694,8 +704,15 @@ static void qcom_pmic_typec_port_stop(struct pmic_typec *tcpm)
 	struct pmic_typec_port *pmic_typec_port = tcpm->pmic_typec_port;
 	int i;
 
-	for (i = 0; i < pmic_typec_port->nr_irqs; i++)
-		disable_irq(pmic_typec_port->irq_data[i].irq);
+	for (i = 0; i < pmic_typec_port->nr_irqs; i++) {
+		struct pmic_typec_port_irq_data *id = &pmic_typec_port->irq_data[i];
+
+		if (id->wake_enabled) {
+			disable_irq_wake(id->irq);
+			id->wake_enabled = false;
+		}
+		disable_irq(id->irq);
+	}
 
 	disable_delayed_work_sync(&pmic_typec_port->cc_debounce_dwork);
 }

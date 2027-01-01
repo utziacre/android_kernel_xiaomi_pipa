@@ -10,6 +10,7 @@
 #include <linux/hex.h>
 #include <linux/device.h>
 #include <linux/hrtimer.h>
+#include <linux/idr.h>
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/kthread.h>
@@ -17,6 +18,7 @@
 #include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/of.h>
 #include <linux/power_supply.h>
 #include <linux/proc_fs.h>
 #include <linux/property.h>
@@ -745,8 +747,11 @@ struct tcpm_port {
 	int mi_ta_voltage;
 	u32 mi_reauth;
 	u32 mi_digest[MI_UVDM_SS_LEN];
-	struct kthread_work mi_get_src_cap_work;
+	u8 mi_get_src_cap_retries;
+	struct kthread_delayed_work mi_get_src_cap_work;
+	struct kthread_work mi_uevent_work;
 	struct device *mi_usbpd_dev;
+	int mi_usbpd_id;
 #ifdef CONFIG_DEBUG_FS
 	struct dentry *dentry;
 	struct mutex logbuffer_lock;	/* log buffer access lock */
@@ -2095,7 +2100,7 @@ static void svdm_consume_identity(struct tcpm_port *port, const u32 *p, int cnt)
 	port->partner_ident.id_header = vdo;
 	port->partner_ident.cert_stat = p[VDO_INDEX_CSTAT];
 	port->partner_ident.product = product;
-	port->mi_adapter_id = ((vdo & 0xffff) << 16) | ((product >> 16) & 0xffff);
+	port->mi_adapter_id = p[cnt - 1] & 0xffff;
 
 	if (port->partner)
 		typec_partner_set_identity(port->partner);
@@ -2173,38 +2178,49 @@ static bool svdm_consume_svids(struct tcpm_port *port, const u32 *p, int cnt,
 	int i;
 
 	for (i = 1; i < cnt; i++) {
+		u16 svid_hi = (p[i] >> 16) & 0xffff;
+		u16 svid_lo = p[i] & 0xffff;
 		u16 svid;
 
-		svid = (p[i] >> 16) & 0xffff;
-		if (!svid)
+		tcpm_log(port, "SVID VDO %d: 0x%08x", i, p[i]);
+		if (!svid_hi && !svid_lo)
 			return false;
 
-		if (pmdata->nsvids >= SVID_DISCOVERY_MAX)
-			goto abort;
+		/*
+		 * Some Xiaomi adapters place a single SVID in the lower half of
+		 * the VDO with 0x0000 in the upper half; skip zero entries
+		 * instead of aborting early (matching vendor policy_engine.c).
+		 */
+		svid = svid_hi;
+		if (svid) {
+			if (pmdata->nsvids >= SVID_DISCOVERY_MAX)
+				goto abort;
 
-		pmdata->svids[pmdata->nsvids++] = svid;
-		tcpm_log(port, "SVID %d: 0x%x", pmdata->nsvids, svid);
-		if (rx_sop_type == TCPC_TX_SOP && svid == MI_PD_SVID) {
-			port->mi_adapter_svid = svid;
-			port->mi_uvdm_state = MI_UVDM_CONNECT;
-			if (port->mi_usbpd_dev)
-				kobject_uevent(&port->mi_usbpd_dev->kobj, KOBJ_CHANGE);
+			pmdata->svids[pmdata->nsvids++] = svid;
+			tcpm_log(port, "SVID %d: 0x%x", pmdata->nsvids, svid);
+			if (rx_sop_type == TCPC_TX_SOP && svid == MI_PD_SVID) {
+				port->mi_adapter_svid = svid;
+				port->mi_uvdm_state = MI_UVDM_CONNECT;
+				if (port->wq && port->mi_usbpd_dev)
+					kthread_queue_work(port->wq,
+							   &port->mi_uevent_work);
+			}
 		}
 
-		svid = p[i] & 0xffff;
-		if (!svid)
-			return false;
+		svid = svid_lo;
+		if (svid) {
+			if (pmdata->nsvids >= SVID_DISCOVERY_MAX)
+				goto abort;
 
-		if (pmdata->nsvids >= SVID_DISCOVERY_MAX)
-			goto abort;
-
-		pmdata->svids[pmdata->nsvids++] = svid;
-		tcpm_log(port, "SVID %d: 0x%x", pmdata->nsvids, svid);
-		if (rx_sop_type == TCPC_TX_SOP && svid == MI_PD_SVID) {
-			port->mi_adapter_svid = svid;
-			port->mi_uvdm_state = MI_UVDM_CONNECT;
-			if (port->mi_usbpd_dev)
-				kobject_uevent(&port->mi_usbpd_dev->kobj, KOBJ_CHANGE);
+			pmdata->svids[pmdata->nsvids++] = svid;
+			tcpm_log(port, "SVID %d: 0x%x", pmdata->nsvids, svid);
+			if (rx_sop_type == TCPC_TX_SOP && svid == MI_PD_SVID) {
+				port->mi_adapter_svid = svid;
+				port->mi_uvdm_state = MI_UVDM_CONNECT;
+				if (port->wq && port->mi_usbpd_dev)
+					kthread_queue_work(port->wq,
+							   &port->mi_uevent_work);
+			}
 		}
 	}
 
@@ -2835,6 +2851,8 @@ static void tcpm_handle_vdm_request(struct tcpm_port *port,
 	u32 p[PD_MAX_PAYLOAD];
 	u32 response[8] = { };
 	int i, rlen = 0;
+	bool was_vdm_busy = false;
+	bool mi_uvdm_notify = false;
 	enum tcpm_transmit_type response_tx_sop_type = TCPC_TX_SOP;
 
 	for (i = 0; i < cnt; i++)
@@ -2852,6 +2870,7 @@ static void tcpm_handle_vdm_request(struct tcpm_port *port,
 			mod_vdm_delayed_work(port, PD_T_VDM_BUSY);
 			return;
 		}
+		was_vdm_busy = true;
 		port->vdm_state = VDM_STATE_DONE;
 	}
 
@@ -2906,6 +2925,14 @@ static void tcpm_handle_vdm_request(struct tcpm_port *port,
 			break;
 		}
 		port->mi_uvdm_state = cmd;
+		if (was_vdm_busy) {
+			hrtimer_cancel(&port->vdm_state_machine_timer);
+			port->vdo_data[0] = 0;
+			port->vdm_state = VDM_STATE_DONE;
+			if (port->ams != NONE_AMS)
+				tcpm_ams_finish(port);
+		}
+		mi_uvdm_notify = true;
 		tcpm_log(port, "Xiaomi UVDM rx cmd=%d num_vdos=%d", cmd, num_vdos);
 	} else {
 		if (port->negotiated_rev >= PD_REV30)
@@ -2932,6 +2959,9 @@ static void tcpm_handle_vdm_request(struct tcpm_port *port,
 	 * Dropping our lock here avoids this.
 	 */
 	mutex_unlock(&port->lock);
+
+	if (mi_uvdm_notify && port->wq && port->mi_usbpd_dev)
+		kthread_queue_work(port->wq, &port->mi_uevent_work);
 
 	if (adev) {
 		switch (adev_action) {
@@ -5250,7 +5280,10 @@ static void tcpm_reset_port(struct tcpm_port *port)
 	port->mi_ta_temp = 0;
 	port->mi_ta_voltage = 0;
 	port->mi_reauth = 0;
+	port->mi_get_src_cap_retries = 0;
 	memset(port->mi_digest, 0, sizeof(port->mi_digest));
+	if (port->wq && port->mi_usbpd_dev)
+		kthread_queue_work(port->wq, &port->mi_uevent_work);
 	tcpm_set_partner_usb_comm_capable(port, false);
 
 	/*
@@ -6131,6 +6164,8 @@ static void run_state_machine(struct tcpm_port *port)
 		}
 
 		power_supply_changed(port->psy);
+		if (port->wq && port->mi_usbpd_dev)
+			kthread_queue_work(port->wq, &port->mi_uevent_work);
 		break;
 
 	/* Accessory states */
@@ -7452,6 +7487,11 @@ static void tcpm_vdm_discovery_work(struct kthread_work *work)
 	 * 2. The vdm_discovery_state will move to VDM_DISCOVERY_COMPLETE otherwise.
 	 */
 	case VDM_DISCOVERY_PARTNER_SVIDS:
+		if (modep->nsvids == 1 && modep->svids[0] == MI_PD_SVID) {
+			/* Xiaomi SVID 0x2717 uses UVDM only; do not spam Discover Modes. */
+			tcpm_update_vdm_discovery_state(port, VDM_DISCOVERY_COMPLETE);
+			goto unlock;
+		}
 		if (modep->nsvids && supports_modal(port)) {
 			msg[0] = VDO(modep->svids[0], 1, svdm_version, CMD_DISCOVER_MODES);
 		} else {
@@ -9006,14 +9046,53 @@ static ssize_t mi_usbpd_verifed_show(struct device *dev,
 	return sysfs_emit(buf, "%d\n", READ_ONCE(port->mi_verified));
 }
 
+static void tcpm_mi_uevent_work(struct kthread_work *work)
+{
+	struct tcpm_port *port = container_of(work, struct tcpm_port,
+					      mi_uevent_work);
+	struct device *dev = READ_ONCE(port->mi_usbpd_dev);
+
+	if (dev)
+		kobject_uevent(&dev->kobj, KOBJ_CHANGE);
+}
+
 static void tcpm_mi_get_src_cap_work(struct kthread_work *work)
 {
 	struct tcpm_port *port = container_of(work, struct tcpm_port,
-					      mi_get_src_cap_work);
+					      mi_get_src_cap_work.work);
+	bool retry = false;
+	int ret;
 
 	mutex_lock(&port->lock);
-	if (port->attached && port->pd_capable && port->state == SNK_READY)
-		tcpm_pd_send_control(port, PD_CTRL_GET_SOURCE_CAP, TCPC_TX_SOP);
+	if (!port->attached || !port->pd_capable || !port->mi_verified)
+		goto unlock;
+
+	/*
+	 * Wait until any in-flight AMS (e.g. Discover SVIDs/Modes right after
+	 * DR_SWAP) completes before sending GET_SOURCE_CAP, otherwise the TCPC
+	 * discards the message and Xiaomi APDOs (pdo5..pdo7) never appear.
+	 */
+	if (port->state != SNK_READY || port->ams != NONE_AMS ||
+	    port->vdm_state != VDM_STATE_DONE || tcpm_vdm_ams(port)) {
+		retry = true;
+		goto unlock;
+	}
+
+	ret = tcpm_pd_send_control(port, PD_CTRL_GET_SOURCE_CAP, TCPC_TX_SOP);
+	if (ret) {
+		tcpm_log(port, "Xiaomi GET_SOURCE_CAP tx failed: %d (retry %u)",
+			 ret, port->mi_get_src_cap_retries);
+		retry = true;
+	} else {
+		port->mi_get_src_cap_retries = 0;
+	}
+
+unlock:
+	if (retry && port->wq && port->mi_get_src_cap_retries < 15) {
+		port->mi_get_src_cap_retries++;
+		kthread_mod_delayed_work(port->wq, &port->mi_get_src_cap_work,
+					 msecs_to_jiffies(100));
+	}
 	mutex_unlock(&port->lock);
 }
 
@@ -9031,13 +9110,14 @@ static ssize_t mi_usbpd_verifed_store(struct device *dev,
 	mutex_lock(&port->lock);
 	if (port->attached && port->pd_capable) {
 		port->mi_verified = val;
+		port->mi_get_src_cap_retries = 0;
 		tcpm_log(port, "Xiaomi usbpd_verifed=%d", val);
 		queue_get_cap = !!val;
 	}
 	mutex_unlock(&port->lock);
 
-	if (queue_get_cap)
-		kthread_queue_work(port->wq, &port->mi_get_src_cap_work);
+	if (queue_get_cap && port->wq)
+		kthread_mod_delayed_work(port->wq, &port->mi_get_src_cap_work, 0);
 	return count;
 }
 static struct device_attribute dev_attr_usbpd_verifed =
@@ -9100,8 +9180,17 @@ static ssize_t mi_request_vdm_cmd_store(struct device *dev,
 		break;
 	case MI_UVDM_VERIFIED:
 	case MI_UVDM_REMOVE_COMPENSATION:
-		if (kstrtou32(hexbuf, 16, &vdos[0]))
+		/*
+		 * Match 4.19 policy_engine.c StringToHex() + LE u32 cast:
+		 * batterysecret writes "%d,0%d000000" (e.g. "6,01000000"),
+		 * which must become VDO 0x00000001 on the wire.
+		 */
+		hlen = strnlen(hexbuf, sizeof(hexbuf) - 1);
+		if (hlen < 2 || hlen > 8 || (hlen & 1) ||
+		    hex2bin(raw, hexbuf, hlen / 2))
 			return -EINVAL;
+		vdos[0] = raw[0] | ((u32)raw[1] << 8) |
+			  ((u32)raw[2] << 16) | ((u32)raw[3] << 24);
 		nvdos = MI_UVDM_VERIFIED_LEN;
 		break;
 	case MI_UVDM_SESSION_SEED:
@@ -9168,12 +9257,17 @@ static const struct class mi_usbpd_class = {
 	.name = "usbpd",
 	.dev_groups = tcpm_psy_attr_groups,
 };
+static DEFINE_IDA(mi_usbpd_ida);
 static unsigned int mi_usbpd_refcnt;
 static DEFINE_MUTEX(mi_usbpd_class_lock);
 
 static void tcpm_mi_usbpd_register(struct tcpm_port *port)
 {
 	struct device *dev;
+	int id;
+
+	if (!of_machine_is_compatible("xiaomi,pipa"))
+		return;
 
 	mutex_lock(&mi_usbpd_class_lock);
 	if (!mi_usbpd_refcnt) {
@@ -9183,14 +9277,20 @@ static void tcpm_mi_usbpd_register(struct tcpm_port *port)
 		}
 	}
 	if (!port->mi_usbpd_dev) {
-		dev = device_create(&mi_usbpd_class, port->dev, MKDEV(0, 0),
-				    port, "usbpd%u", mi_usbpd_refcnt);
-		if (!IS_ERR(dev)) {
-			port->mi_usbpd_dev = dev;
-			mi_usbpd_refcnt++;
-		} else if (!mi_usbpd_refcnt) {
-			class_unregister(&mi_usbpd_class);
+		id = ida_alloc(&mi_usbpd_ida, GFP_KERNEL);
+		if (id >= 0) {
+			dev = device_create(&mi_usbpd_class, port->dev,
+					    MKDEV(0, 0), port, "usbpd%d", id);
+			if (!IS_ERR(dev)) {
+				port->mi_usbpd_dev = dev;
+				port->mi_usbpd_id = id;
+				mi_usbpd_refcnt++;
+			} else {
+				ida_free(&mi_usbpd_ida, id);
+			}
 		}
+		if (!mi_usbpd_refcnt)
+			class_unregister(&mi_usbpd_class);
 	}
 	mutex_unlock(&mi_usbpd_class_lock);
 }
@@ -9201,6 +9301,7 @@ static void tcpm_mi_usbpd_unregister(struct tcpm_port *port)
 	if (port->mi_usbpd_dev) {
 		device_unregister(port->mi_usbpd_dev);
 		port->mi_usbpd_dev = NULL;
+		ida_free(&mi_usbpd_ida, port->mi_usbpd_id);
 		if (mi_usbpd_refcnt && !--mi_usbpd_refcnt)
 			class_unregister(&mi_usbpd_class);
 	}
@@ -9217,7 +9318,6 @@ static int devm_tcpm_psy_register(struct tcpm_port *port)
 
 	psy_cfg.drv_data = port;
 	psy_cfg.fwnode = dev_fwnode(port->dev);
-	psy_cfg.attr_grp = tcpm_psy_attr_groups;
 	psy_name = devm_kzalloc(port->dev, psy_name_len, GFP_KERNEL);
 	if (!psy_name)
 		return -ENOMEM;
@@ -9312,7 +9412,8 @@ struct tcpm_port *tcpm_register_port(struct device *dev, struct tcpc_dev *tcpc)
 	kthread_init_work(&port->event_work, tcpm_pd_event_handler);
 	kthread_init_work(&port->enable_frs, tcpm_enable_frs_work);
 	kthread_init_work(&port->vdm_discovery_work, tcpm_vdm_discovery_work);
-	kthread_init_work(&port->mi_get_src_cap_work, tcpm_mi_get_src_cap_work);
+	kthread_init_delayed_work(&port->mi_get_src_cap_work, tcpm_mi_get_src_cap_work);
+	kthread_init_work(&port->mi_uevent_work, tcpm_mi_uevent_work);
 	hrtimer_setup(&port->state_machine_timer, state_machine_timer_handler, CLOCK_MONOTONIC,
 		      HRTIMER_MODE_REL);
 	hrtimer_setup(&port->vdm_state_machine_timer, vdm_state_machine_timer_handler,
@@ -9414,6 +9515,8 @@ void tcpm_unregister_port(struct tcpm_port *port)
 	int i;
 
 	port->registered = false;
+	kthread_cancel_delayed_work_sync(&port->mi_get_src_cap_work);
+	kthread_cancel_work_sync(&port->mi_uevent_work);
 	kthread_destroy_worker(port->wq);
 	port->wq = NULL;
 

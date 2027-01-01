@@ -2784,7 +2784,7 @@ static const struct proc_ops nvt_aftersales_test_ops = {
 	.proc_open = tp_selftest_open,
 	.proc_read = tp_selftest_read,
 	.proc_write = tp_selftest_write,
-	.proc_lseek = seq_lseek,
+	.proc_lseek = default_llseek,
 	.proc_release = tp_selftest_close,
 };
 #else
@@ -2793,7 +2793,7 @@ static const struct file_operations nvt_aftersales_test_ops = {
 	.open = tp_selftest_open,
 	.read = tp_selftest_read,
 	.write = tp_selftest_write,
-	.llseek = seq_lseek,
+	.llseek = default_llseek,
 	.release = tp_selftest_close,
 };
 #endif

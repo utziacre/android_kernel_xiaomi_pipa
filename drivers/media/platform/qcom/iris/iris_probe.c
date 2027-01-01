@@ -14,6 +14,8 @@
 
 #include "iris_core.h"
 #include "iris_ctrls.h"
+#include "iris_instance.h"
+#include "iris_state.h"
 #include "iris_vidc.h"
 
 static int iris_init_icc(struct iris_core *core)
@@ -269,9 +271,22 @@ static void iris_sys_error_handler(struct work_struct *work)
 {
 	struct iris_core *core =
 			container_of(work, struct iris_core, sys_error_handler.work);
+	struct iris_inst *instance;
+	int ret;
+
+	mutex_lock(&core->lock);
+	list_for_each_entry(instance, &core->instances, list)
+		iris_inst_change_state(instance, IRIS_INST_ERROR);
+	mutex_unlock(&core->lock);
 
 	iris_core_deinit(core);
+
+	ret = pm_runtime_resume_and_get(core->dev);
+	if (ret < 0)
+		return;
+
 	iris_core_init(core);
+	pm_runtime_put_sync(core->dev);
 }
 
 static int iris_probe(struct platform_device *pdev)

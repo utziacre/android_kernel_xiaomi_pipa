@@ -1020,14 +1020,14 @@ config INPUT_STPMIC1_ONKEY
 	  can be used to wakeup from low power modes and force a shut-down on
 	  long press.
 
+	  To compile this driver as a module, choose M here: the
+	  module will be called stpmic1_onkey.
+
 config INPUT_XIAOMI_KEYBOARD
 	tristate "Xiaomi Pad 6 (pipa) PogoPin keyboard controller"
 	depends on GPIOLIB && OF
 	help
 	  Say Y here to enable power, reset, and connection-status support for
 	  the Xiaomi Pad 6 magnetic PogoPin keyboard and touchpad controller.
-
-	  To compile this driver as a module, choose M here: the
-	  module will be called stpmic1_onkey.
 
 endif

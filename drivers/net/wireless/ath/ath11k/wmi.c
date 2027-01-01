@@ -2152,9 +2152,9 @@ void ath11k_wmi_start_scan_init(struct ath11k *ar,
 		arg->scan_priority = WMI_SCAN_PRIORITY_MEDIUM;
 	else
 		arg->scan_priority = WMI_SCAN_PRIORITY_LOW;
-	arg->dwell_time_active = 60;
+	arg->dwell_time_active = 50;
 	arg->dwell_time_active_2g = 0;
-	arg->dwell_time_passive = 220;
+	arg->dwell_time_passive = 150;
 	arg->dwell_time_active_6g = 40;
 	arg->dwell_time_passive_6g = 30;
 	arg->min_rest_time = 50;

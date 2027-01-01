@@ -133,13 +133,7 @@ static int update_config(struct clk_rcg2 *rcg)
 		udelay(1);
 	}
 
-	{
-		u32 cfg = 0;
-
-		regmap_read(rcg->clkr.regmap, rcg->cmd_rcgr + CFG_REG, &cfg);
-		WARN(1, "%s: rcg didn't update its configuration (cmd=0x%x cfg=0x%x).",
-		     name, cmd, cfg);
-	}
+	WARN(1, "%s: rcg didn't update its configuration.", name);
 	return -EBUSY;
 }
 

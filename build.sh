@@ -8,7 +8,7 @@ DTB_REL="qcom/sm8250-xiaomi-pipa.dtb"
 RAMDISK="${RAMDISK:-${OUT_DIR}/ramdisks/boot/ramdisk}"
 BOOT_IMG="${OUT_DIR}/boot.img"
 
-CMDLINE="console=ttynull loglevel=4 no_console_suspend vt.global_cursor_default=0 firmware_class.path=/vendor/firmware,/vendor/firmware_mnt/image androidboot.boot_devices=soc/1d84000.ufshc androidboot.init_fatal_panic=1 cnss2.disable_nv_mac=1 androidboot.hardware=qcom androidboot.console=ttyMSM0 androidboot.memcg=1 androidboot.usbcontroller=a600000.dwc3 swiotlb=2048 loop.max_part=7 cgroup.memory=nokmem,nosocket reboot=panic_warm androidboot.fstab_suffix=qcom androidboot.init_fatal_reboot_target=recovery buildvariant=user androidboot.selinux=enforcing"
+CMDLINE="console=ttynull loglevel=4 no_console_suspend vt.global_cursor_default=0 firmware_class.path=/vendor/firmware,/vendor/firmware_mnt/image androidboot.boot_devices=soc/1d84000.ufshc androidboot.init_fatal_panic=1 androidboot.hardware=qcom androidboot.console=ttyMSM0 androidboot.memcg=1 androidboot.usbcontroller=a600000.dwc3 swiotlb=2048 loop.max_part=7 cgroup.memory=nokmem,nosocket reboot=panic_warm androidboot.fstab_suffix=qcom androidboot.init_fatal_reboot_target=recovery buildvariant=user androidboot.selinux=enforcing"
 
 MAKE_ARGS=(
 	"O=${OUT_DIR}"

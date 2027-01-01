@@ -2448,8 +2448,8 @@ static int cam_cc_sm8250_probe(struct platform_device *pdev)
 	clk_lucid_pll_configure(&cam_cc_pll4, regmap, &cam_cc_pll4_config);
 
 	/* Keep GDSC/sleep clocks enabled in HW without pinning camcc runtime PM. */
-	qcom_branch_set_clk_en(regmap, 0xc16c); /* cam_cc_gdsc_clk */
-	qcom_branch_set_clk_en(regmap, 0xc188); /* cam_cc_sleep_clk */
+	qcom_branch_set_clk_en(regmap, cam_cc_gdsc_clk.clkr.enable_reg);
+	qcom_branch_set_clk_en(regmap, cam_cc_sleep_clk.clkr.enable_reg);
 
 	ret = qcom_cc_really_probe(&pdev->dev, &cam_cc_sm8250_desc, regmap);
 	pm_runtime_put(&pdev->dev);

@@ -645,7 +645,6 @@ static struct clk_regmap_div disp_cc_mdss_byte0_div_clk_src = {
 			&disp_cc_mdss_byte0_clk_src.clkr.hw,
 		},
 		.num_parents = 1,
-		.flags = 0,
 		.ops = &clk_regmap_div_ops,
 	},
 };
@@ -661,7 +660,6 @@ static struct clk_regmap_div disp_cc_mdss_byte1_div_clk_src = {
 			&disp_cc_mdss_byte1_clk_src.clkr.hw,
 		},
 		.num_parents = 1,
-		.flags = 0,
 		.ops = &clk_regmap_div_ops,
 	},
 };

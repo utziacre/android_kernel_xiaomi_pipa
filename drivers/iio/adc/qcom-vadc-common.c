@@ -21,6 +21,8 @@ struct vadc_map_pt {
 	s32 y;
 };
 
+#include "qcom-adc5-batt-therm.h"
+
 /* Voltage to temperature */
 static const struct vadc_map_pt adcmap_100k_104ef_104fb[] = {
 	{1758,	-40000 },
@@ -305,7 +307,6 @@ static int qcom_vadc_scale_hw_calib_volt(
 				const struct u32_fract *prescale,
 				const struct adc5_data *data,
 				u16 adc_code, int *result_uv);
-#include "qcom-adc5-batt-therm.h"
 
 static int qcom_vadc_map_voltage_temp(const struct vadc_map_pt *pts,
 				      u32 tablesize, s32 input, int *output);

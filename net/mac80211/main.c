@@ -1651,6 +1651,30 @@ int ieee80211_register_hw(struct ieee80211_hw *hw)
 				   "Failed to add default virtual iface\n");
 	}
 
+	/*
+	 * Pre-create an admin-DOWN p2p0 netdev when P2P_CLIENT is supported so
+	 * Android WifiHAL / wpa_supplicant (p2p_no_group_iface=1) can open
+	 * p2p0 directly without requiring dynamic nl80211 creation.
+	 */
+	if ((local->hw.wiphy->interface_modes & BIT(NL80211_IFTYPE_P2P_CLIENT)) &&
+	    !ieee80211_hw_check(hw, NO_AUTO_VIF)) {
+		struct vif_params p2p_params = {0};
+
+		if (is_valid_ether_addr(local->hw.wiphy->perm_addr)) {
+			ether_addr_copy(p2p_params.macaddr,
+					local->hw.wiphy->perm_addr);
+			if (p2p_params.macaddr[0] & 0x02)
+				p2p_params.macaddr[0] ^= 0x04;
+			else
+				p2p_params.macaddr[0] |= 0x02;
+		}
+		result = ieee80211_if_add(local, "p2p%d", NET_NAME_ENUM, NULL,
+					  NL80211_IFTYPE_P2P_CLIENT, &p2p_params);
+		if (result)
+			wiphy_warn(local->hw.wiphy,
+				   "Failed to add default P2P virtual iface\n");
+	}
+
 	wiphy_unlock(hw->wiphy);
 	rtnl_unlock();
 

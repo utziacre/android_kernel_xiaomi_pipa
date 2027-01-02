@@ -41,6 +41,7 @@
 #include <linux/pm_qos.h>
 #include <linux/reboot.h>
 #include <linux/sched.h>
+#include <linux/sched/topology.h>
 #include <linux/slab.h>
 #include <linux/soc/qcom/qcom_aoss.h>
 #include <linux/sort.h>
@@ -941,9 +942,37 @@ err_cpuhp:
 	return ret;
 }
 
+static void qcom_aio_pin_efficiency_cpus(void)
+{
+	cpumask_t eff_mask;
+	unsigned long min_cap = ULONG_MAX;
+	int cpu;
+
+	for_each_possible_cpu(cpu) {
+		unsigned long cap = arch_scale_cpu_capacity(cpu);
+
+		if (cap && cap < min_cap)
+			min_cap = cap;
+	}
+
+	if (min_cap == ULONG_MAX)
+		return;
+
+	cpumask_clear(&eff_mask);
+	for_each_possible_cpu(cpu) {
+		if (arch_scale_cpu_capacity(cpu) == min_cap)
+			cpumask_set_cpu(cpu, &eff_mask);
+	}
+
+	if (!cpumask_empty(&eff_mask) &&
+	    !cpumask_equal(&eff_mask, cpu_possible_mask))
+		set_cpus_allowed_ptr(current, &eff_mask);
+}
+
 static int qcom_aio_thread_fn(void *data)
 {
 	sched_set_fifo_low(current);
+	qcom_aio_pin_efficiency_cpus();
 	set_freezable();
 
 	while (!kthread_should_stop()) {

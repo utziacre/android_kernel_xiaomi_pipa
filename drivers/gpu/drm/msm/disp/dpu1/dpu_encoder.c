@@ -2339,9 +2339,19 @@ void dpu_encoder_kickoff(struct drm_encoder *drm_enc)
 	else
 		_dpu_encoder_kickoff_phys(dpu_enc);
 
-	/* allow phys encs to handle any post-kickoff business */
+	/*
+	 * Allow phys encs to handle any post-kickoff business.
+	 * In split-display video mode, arm the slave timing engine before the
+	 * master so both interfaces start in phase when SPLIT_DISPLAY_EN is set.
+	 */
+	if (dpu_enc->cur_slave && dpu_enc->cur_slave->ops.handle_post_kickoff)
+		dpu_enc->cur_slave->ops.handle_post_kickoff(dpu_enc->cur_slave);
+	if (dpu_enc->cur_master && dpu_enc->cur_master->ops.handle_post_kickoff)
+		dpu_enc->cur_master->ops.handle_post_kickoff(dpu_enc->cur_master);
 	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
 		phys = dpu_enc->phys_encs[i];
+		if (phys == dpu_enc->cur_slave || phys == dpu_enc->cur_master)
+			continue;
 		if (phys->ops.handle_post_kickoff)
 			phys->ops.handle_post_kickoff(phys);
 	}

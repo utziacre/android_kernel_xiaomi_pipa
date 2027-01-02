@@ -980,6 +980,23 @@ static int _dpu_kms_drm_obj_init(struct dpu_kms *dpu_kms)
 			primary_planes[primary_planes_idx++] = plane;
 	}
 
+	if (dpu_use_virtual_planes) {
+		int overlay_planes = catalog->sspp_count - primary_planes_idx -
+				     cursor_planes_idx;
+		int total_planes = catalog->sspp_count;
+
+		for (i = overlay_planes;
+		     i < catalog->sspp_count && total_planes < MAX_PLANES;
+		     i++, total_planes++) {
+			plane = dpu_plane_init_virtual(dev, DRM_PLANE_TYPE_OVERLAY,
+						       (1UL << max_crtc_count) - 1);
+			if (IS_ERR(plane)) {
+				DPU_ERROR("dpu_plane_init_virtual overlay failed\n");
+				return PTR_ERR(plane);
+			}
+		}
+	}
+
 	max_crtc_count = min(max_crtc_count, primary_planes_idx);
 
 	/* Create one CRTC per encoder */

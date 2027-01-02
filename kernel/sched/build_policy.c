@@ -21,6 +21,7 @@
 #include <linux/sched/rt.h>
 
 #include <linux/cpuidle.h>
+#include <linux/energy_model.h>
 #include <linux/jiffies.h>
 #include <linux/kobject.h>
 #include <linux/livepatch.h>

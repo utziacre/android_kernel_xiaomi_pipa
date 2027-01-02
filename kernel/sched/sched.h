@@ -3542,6 +3542,45 @@ extern void init_dl_rq(struct dl_rq *dl_rq);
 extern void cfs_bandwidth_usage_inc(void);
 extern void cfs_bandwidth_usage_dec(void);
 
+#ifdef CONFIG_SCHED_VCAP
+extern unsigned int sysctl_sched_vcap;
+extern u64 vcap_power_sample;
+void vcap_update_power(void);
+
+/* One 64-bit snapshot. EM_MAX_POWER fits in 26 bits. */
+#define VCAP_POWER_TTL		max(1UL, (unsigned long)(HZ / 32))
+#define VCAP_GAMMA_MASK		GENMASK_ULL(8, 0)
+#define VCAP_REF_SHIFT		9
+#define VCAP_REF_MASK		GENMASK_ULL(34, 9)
+#define VCAP_STAMP_SHIFT	35
+#define VCAP_STAMP_MASK		GENMASK_ULL(28, 0)
+
+static inline u32 vcap_power_feedback(u32 *ref)
+{
+	u64 sample = READ_ONCE(vcap_power_sample);
+	u64 age = (jiffies - (sample >> VCAP_STAMP_SHIFT)) & VCAP_STAMP_MASK;
+
+	*ref = (sample & VCAP_REF_MASK) >> VCAP_REF_SHIFT;
+	if (!READ_ONCE(sysctl_sched_vcap) || !*ref ||
+	    age > VCAP_POWER_TTL)
+		return 256;
+
+	return sample & VCAP_GAMMA_MASK;
+}
+
+static inline u32 vcap_read_global_gamma(void)
+{
+	u32 ref;
+
+	return vcap_power_feedback(&ref);
+}
+#else
+static inline u32 vcap_read_global_gamma(void)
+{
+	return 256U;
+}
+#endif
+
 #ifdef CONFIG_NO_HZ_COMMON
 
 #define NOHZ_BALANCE_KICK_BIT	0

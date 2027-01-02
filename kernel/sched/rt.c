@@ -8,6 +8,7 @@
 #undef TRACE_INCLUDE_PATH
 #include "sched.h"
 #include "pelt.h"
+#include "vcap.h"
 
 int sched_rr_timeslice = RR_TIMESLICE;
 /* More than 4 hours if BW_SHIFT equals 20. */
@@ -981,6 +982,7 @@ static void update_curr_rt(struct rq *rq)
 	if (donor->sched_class != &rt_sched_class)
 		return;
 
+	/* update_se() already accounts VCAP execution for rq->curr. */
 	delta_exec = update_curr_common(rq);
 	if (unlikely(delta_exec <= 0))
 		return;
@@ -1482,6 +1484,7 @@ static bool dequeue_task_rt(struct rq *rq, struct task_struct *p, int flags)
 	struct sched_rt_entity *rt_se = &p->rt;
 
 	update_curr_rt(rq);
+	vcap_rt_record_sleep(p, flags);
 	dequeue_rt_entity(rt_se, flags);
 
 	dequeue_pushable_task(rq, p);
@@ -1905,6 +1908,12 @@ static int find_lowest_rq(struct task_struct *sched_ctx, struct task_struct *exe
 
 	if (!ret)
 		return -1; /* No targets found */
+
+	if (vcap_rt_enabled()) {
+		cpu = vcap_find_lowest_rt_cpu(sched_ctx, exec_ctx, lowest_mask);
+		if (cpu >= 0)
+			return cpu;
+	}
 
 	cpu = task_cpu(sched_ctx);
 
@@ -2780,6 +2789,25 @@ static int task_is_throttled_rt(struct task_struct *p, int cpu)
 }
 #endif /* CONFIG_SCHED_CORE */
 
+#ifdef CONFIG_SCHED_VCAP
+static int vcap_rt_select_task_rq(struct task_struct *p, int cpu, int flags)
+{
+	if (vcap_rt_enabled()) {
+		int target = -1;
+
+		trace_android_rvh_select_task_rq_rt(p, cpu, flags & 0xF,
+						    flags, &target);
+		if (target >= 0)
+			return target;
+
+		target = vcap_select_task_rq_rt(p, cpu, flags);
+		if (target >= 0)
+			return target;
+	}
+	return select_task_rq_rt(p, cpu, flags);
+}
+#endif
+
 DEFINE_SCHED_CLASS(rt) = {
 	.enqueue_task		= enqueue_task_rt,
 	.dequeue_task		= dequeue_task_rt,
@@ -2792,7 +2820,11 @@ DEFINE_SCHED_CLASS(rt) = {
 	.set_next_task          = set_next_task_rt,
 
 	.balance		= balance_rt,
+#ifdef CONFIG_SCHED_VCAP
+	.select_task_rq		= vcap_rt_select_task_rq,
+#else
 	.select_task_rq		= select_task_rq_rt,
+#endif
 	.set_cpus_allowed       = set_cpus_allowed_common,
 	.rq_online              = rq_online_rt,
 	.rq_offline             = rq_offline_rt,

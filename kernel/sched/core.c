@@ -4752,6 +4752,12 @@ bool ttwu_state_match(struct task_struct *p, unsigned int state, int *success)
 	return match > 0;
 }
 
+static inline void ttwu_migrate(struct task_struct *p, int cpu)
+{
+	psi_ttwu_dequeue(p);
+	set_task_cpu(p, cpu);
+}
+
 /*
  * Notes on Program-Order guarantees on SMP systems.
  *
@@ -5027,8 +5033,7 @@ int try_to_wake_up(struct task_struct *p, unsigned int state, int wake_flags)
 			}
 
 			wake_flags |= WF_MIGRATED;
-			psi_ttwu_dequeue(p);
-			set_task_cpu(p, cpu);
+			ttwu_migrate(p, cpu);
 		} else if (cpu != p->wake_cpu) {
 			/*
 			 * If we were proxy-migrated to cpu, then
@@ -5203,6 +5208,9 @@ static void __sched_fork(u64 clone_flags, struct task_struct *p)
 	p->se.vruntime			= 0;
 	p->se.vlag			= 0;
 	p->se.rel_deadline		= 0;
+#ifdef CONFIG_SCHED_VCAP
+	memset(&p->se.vcap, 0, sizeof(p->se.vcap));
+#endif
 	INIT_LIST_HEAD(&p->se.group_node);
 
 	/* A delayed task cannot be in clone(). */
@@ -6442,6 +6450,10 @@ void sched_tick(void)
 	scx_tick(rq);
 
 	rq_unlock(rq, &rf);
+
+#ifdef CONFIG_SCHED_VCAP
+	vcap_update_power();
+#endif
 
 	if (sched_feat(LATENCY_WARN) && resched_latency)
 		resched_latency_warn(cpu, resched_latency);

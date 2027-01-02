@@ -586,7 +586,22 @@ struct sched_entity {
 	unsigned char			sched_delayed;
 	unsigned char			rel_deadline;
 	unsigned char			custom_slice;
-					/* hole */
+#ifdef CONFIG_SCHED_VCAP
+	struct_group(vcap,
+		u32	burst_avg_us;
+		u32	vcap_work_us;
+		u32	vcap_error_us;
+		u32	vcap_stall_us;
+		u16	wakeup_urgency;
+		u16	vcap_demand;
+		u16	vcap_debt_q8;
+		u64	vcap_last_sleep;
+		u64	vcap_runtime;
+		u64	vcap_work;
+		u64	vcap_stall;
+		s64	vcap_lag;	/* Signed capacity service, full-speed ns */
+	);
+#endif
 
 	u64				exec_start;
 	u64				sum_exec_runtime;

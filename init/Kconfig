@@ -947,6 +947,23 @@ config SCHED_PROXY_EXEC
 	  This option enables proxy execution, a mechanism for mutex-owning
 	  tasks to inherit the scheduling context of higher priority waiters.
 
+config SCHED_VCAP
+	bool "Virtual-Capacity and Virtual-Delay heterogeneous scheduler"
+	depends on SMP && ENERGY_MODEL && CPU_FREQ && 64BIT
+	help
+	  Enable the Virtual-Capacity and Virtual-Delay (VCAP) scheduler layer
+	  on top of EEVDF and EAS.
+
+	  Estimate service time from observed work, capacity and memory
+	  stalls. Price delay and marginal CPU domain energy on CFS and
+	  RT wakeups. Preserve EEVDF slices and cpupri eligibility. Use
+	  runnable and capacity deficits during load balancing.
+
+	  When enabled, it can be toggled at runtime via
+	  /proc/sys/kernel/sched_vcap.
+
+	  If unsure, say N.
+
 endmenu
 
 #

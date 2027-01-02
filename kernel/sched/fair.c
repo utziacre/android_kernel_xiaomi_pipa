@@ -58,6 +58,7 @@
 #include <uapi/linux/sched/types.h>
 
 #include "sched.h"
+#include "venergy.h"
 #include "stats.h"
 #include "autogroup.h"
 
@@ -105,6 +106,43 @@ unsigned int sysctl_sched_tunable_scaling = SCHED_TUNABLESCALING_LOG;
 unsigned int sysctl_sched_base_slice			= 700000ULL;
 EXPORT_SYMBOL_GPL(sysctl_sched_base_slice);
 static unsigned int normalized_sysctl_sched_base_slice	= 700000ULL;
+
+#ifdef CONFIG_SCHED_VCAP
+/*
+ * Enable Virtual-Capacity / Virtual-Delay (VCAP) heterogeneous scheduling
+ * (0/1), controlling wakeup urgency inheritance,
+ * social-potential placement, and virtual-capacity deficit migration.
+ */
+unsigned int sysctl_sched_vcap __read_mostly		= 1;
+int sysctl_sched_venergy_bias __read_mostly		= 0;
+unsigned int sysctl_sched_venergy_budget_pct __read_mostly = 100;
+unsigned int sysctl_sched_venergy_mem_weight __read_mostly = 100;
+unsigned int sysctl_sched_venergy_mig_cost __read_mostly = 100;
+u64 vcap_power_sample ____cacheline_aligned;
+
+#ifdef CONFIG_SYSCTL
+static int sysctl_venergy_bias_min			= -100;
+static int sysctl_venergy_bias_max			= 100;
+static unsigned int sysctl_venergy_budget_min		= 25;
+static unsigned int sysctl_venergy_pct_max		= 400;
+#endif
+
+static inline bool sched_vcap_enabled(void)
+{
+	return READ_ONCE(sysctl_sched_vcap) != 0;
+}
+
+static void vcap_account_lag(struct task_struct *p, int cpu, u64 ns);
+static void vcap_add_debt(struct rq *rq, struct sched_entity *se, u32 debt);
+static void vcap_remove_debt(struct rq *rq, struct sched_entity *se);
+struct lb_env;
+static int vcap_detach_deficit(struct lb_env *env);
+#else
+static inline bool sched_vcap_enabled(void)
+{
+	return false;
+}
+#endif
 
 /*
  * After fork, child runs first. If set to 0 (default) then
@@ -172,6 +210,53 @@ static const struct ctl_table sched_fair_sysctls[] = {
 		.mode           = 0644,
 		.proc_handler   = proc_dointvec,
 	},
+#ifdef CONFIG_SCHED_VCAP
+	{
+		.procname       = "sched_vcap",
+		.data           = &sysctl_sched_vcap,
+		.maxlen         = sizeof(unsigned int),
+		.mode           = 0644,
+		.proc_handler   = proc_dointvec_minmax,
+		.extra1         = SYSCTL_ZERO,
+		.extra2         = SYSCTL_ONE,
+	},
+	{
+		.procname       = "sched_venergy_bias",
+		.data           = &sysctl_sched_venergy_bias,
+		.maxlen         = sizeof(int),
+		.mode           = 0644,
+		.proc_handler   = proc_dointvec_minmax,
+		.extra1         = &sysctl_venergy_bias_min,
+		.extra2         = &sysctl_venergy_bias_max,
+	},
+	{
+		.procname       = "sched_venergy_budget_pct",
+		.data           = &sysctl_sched_venergy_budget_pct,
+		.maxlen         = sizeof(unsigned int),
+		.mode           = 0644,
+		.proc_handler   = proc_dointvec_minmax,
+		.extra1         = &sysctl_venergy_budget_min,
+		.extra2         = &sysctl_venergy_pct_max,
+	},
+	{
+		.procname       = "sched_venergy_mem_weight",
+		.data           = &sysctl_sched_venergy_mem_weight,
+		.maxlen         = sizeof(unsigned int),
+		.mode           = 0644,
+		.proc_handler   = proc_dointvec_minmax,
+		.extra1         = SYSCTL_ZERO,
+		.extra2         = &sysctl_venergy_pct_max,
+	},
+	{
+		.procname       = "sched_venergy_mig_cost",
+		.data           = &sysctl_sched_venergy_mig_cost,
+		.maxlen         = sizeof(unsigned int),
+		.mode           = 0644,
+		.proc_handler   = proc_dointvec_minmax,
+		.extra1         = SYSCTL_ZERO,
+		.extra2         = &sysctl_venergy_pct_max,
+	},
+#endif
 #ifdef CONFIG_CFS_BANDWIDTH
 	{
 		.procname       = "sched_cfs_bandwidth_slice_us",
@@ -1327,10 +1412,20 @@ static bool update_deadline(struct cfs_rq *cfs_rq, struct sched_entity *se)
 	if (vruntime_cmp(se->vruntime, "<", se->deadline))
 		return false;
 
+#ifdef CONFIG_SCHED_VCAP
+	if (entity_is_task(se)) {
+		/* Inherited wakeup urgency lasts at most one slice */
+		if (se->vcap_debt_q8)
+			vcap_remove_debt(rq_of(cfs_rq), se);
+		if (se->wakeup_urgency)
+			WRITE_ONCE(se->wakeup_urgency, 0);
+	}
+#endif
+
 	/*
 	 * For EEVDF the virtual time slope is determined by w_i (iow.
 	 * nice) while the request time r_i is determined by
-	 * sysctl_sched_base_slice.
+	 * sysctl_sched_base_slice (modulated by latency-criticality slice).
 	 */
 	if (!se->custom_slice)
 		se->slice = sysctl_sched_base_slice;
@@ -1460,6 +1555,12 @@ static s64 update_se(struct rq *rq, struct sched_entity *se)
 		 */
 		running->se.exec_start = now;
 		running->se.sum_exec_runtime += delta_exec;
+#ifdef CONFIG_SCHED_VCAP
+		if (sched_vcap_enabled()) {
+			vcap_account_exec(&running->se, cpu_of(rq), delta_exec);
+			vcap_account_lag(running, cpu_of(rq), delta_exec);
+		}
+#endif
 
 		trace_sched_stat_runtime(running, delta_exec);
 		account_group_exec_runtime(running, delta_exec);
@@ -6408,6 +6509,24 @@ static inline int task_fits_cpu(struct task_struct *p, int cpu)
 	return (util_fits_cpu(util, uclamp_min, uclamp_max, cpu) > 0);
 }
 
+static inline int fair_task_fits_cpu(struct task_struct *p, int cpu)
+{
+#ifdef CONFIG_SCHED_VCAP
+	if (sched_vcap_enabled()) {
+		unsigned long req;
+
+		if (task_has_idle_policy(p) || p->policy == SCHED_BATCH)
+			return 1;
+		req = vcap_task_vutil(p);
+		if (uclamp_is_used())
+			req = clamp(req, uclamp_eff_value(p, UCLAMP_MIN),
+				    uclamp_eff_value(p, UCLAMP_MAX));
+		return req <= capacity_of(cpu);
+	}
+#endif
+	return task_fits_cpu(p, cpu);
+}
+
 inline void update_misfit_status(struct task_struct *p, struct rq *rq)
 {
 	int cpu = cpu_of(rq);
@@ -6423,7 +6542,7 @@ inline void update_misfit_status(struct task_struct *p, struct rq *rq)
 	 */
 	if (!p || (p->nr_cpus_allowed == 1) ||
 	    (arch_scale_cpu_capacity(cpu) == p->max_allowed_capacity) ||
-	    task_fits_cpu(p, cpu)) {
+	    fair_task_fits_cpu(p, cpu)) {
 
 		rq->misfit_task_load = 0;
 		return;
@@ -8303,6 +8422,11 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 
 	if (task_is_throttled(p) && enqueue_throttled_task(p))
 		return;
+#ifdef CONFIG_SCHED_VCAP
+	if (sched_vcap_enabled() && se->vlag > 0 &&
+	    (!se->sched_delayed || (flags & ENQUEUE_WAKEUP)))
+		vcap_add_debt(rq, se, vcap_service_debt_q8(p, se->vlag));
+#endif
 
 	/*
 	 * The code below (indirectly) updates schedutil which looks at
@@ -8442,6 +8566,13 @@ static bool __dequeue_task(struct rq *rq, struct task_struct *p, int flags)
 
 	update_curr_eevdf(cfs_rq);
 	update_entity_lag(cfs_rq, se);
+#ifdef CONFIG_SCHED_VCAP
+	if (se->vcap_debt_q8)
+		vcap_remove_debt(rq, se);
+	if (sched_vcap_enabled() && task_sleep && !task_delayed &&
+	    !(flags & DEQUEUE_THROTTLE))
+		vcap_finish_burst(se);
+#endif
 
 	if (flags & DEQUEUE_DELAYED) {
 		WARN_ON_ONCE(!se->sched_delayed);
@@ -9832,6 +9963,8 @@ compute_energy(struct energy_env *eenv, struct perf_domain *pd,
  * other use-cases too. So, until someone finds a better way to solve this,
  * let's keep things simple by re-using the existing slow path.
  */
+#include "vcap.h"
+
 static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sync)
 {
 	struct cpumask *cpus = this_cpu_cpumask_var_ptr(select_rq_mask);
@@ -9856,9 +9989,8 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 	cpu = smp_processor_id();
 	if (sync && cpu_rq(cpu)->nr_running == 1 &&
 	    cpumask_test_cpu(cpu, p->cpus_ptr) &&
-	    task_fits_cpu(p, cpu)) {
+	    task_fits_cpu(p, cpu))
 		return cpu;
-	}
 
 	/*
 	 * Energy-aware wake-up happens on the lowest sched_domain starting
@@ -9872,7 +10004,6 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 
 	target = prev_cpu;
 
-	sync_entity_load_avg(&p->se);
 	if (!task_util_est(p) && p_util_min == 0)
 		return target;
 
@@ -11062,8 +11193,8 @@ static inline bool task_misfits_asym_cpu(struct lb_env *env, struct task_struct 
 	 * cannot make things worse, so let the LLC preference decide.
 	 */
 	if ((env->sd->flags & SD_ASYM_CPUCAPACITY) && p &&
-	    !task_fits_cpu(p, env->dst_cpu) &&
-	    task_fits_cpu(p, env->src_cpu))
+	    !fair_task_fits_cpu(p, env->dst_cpu) &&
+	    fair_task_fits_cpu(p, env->src_cpu))
 		return true;
 
 	return false;
@@ -11348,6 +11479,17 @@ int can_migrate_task(struct task_struct *p, struct lb_env *env)
 	if (env->flags & LBF_ACTIVE_LB)
 		return !migrate_llc_task_wrong_dst(p, env);
 
+#ifdef CONFIG_SCHED_VCAP
+	/*
+	 * Override cache locality only for an actual capacity misfit
+	 * that the destination can resolve.
+	 */
+	if (sched_vcap_enabled() && env->migration_type == migrate_misfit &&
+	    !fair_task_fits_cpu(p, env->src_cpu) &&
+	    fair_task_fits_cpu(p, env->dst_cpu))
+		return 1;
+#endif
+
 	degrades = migrate_degrades_locality(p, env);
 	if (!degrades) {
 		/*
@@ -11473,6 +11615,17 @@ static int detach_tasks(struct lb_env *env)
 	if (env->imbalance <= 0)
 		return 0;
 
+#ifdef CONFIG_SCHED_VCAP
+	if (sched_vcap_enabled()) {
+		detached = vcap_detach_deficit(env);
+		if (detached && (env->imbalance <= 0 ||
+		    (IS_ENABLED(CONFIG_PREEMPTION) && env->idle == CPU_NEWLY_IDLE))) {
+			schedstat_add(env->sd->lb_gained[env->idle], detached);
+			return detached;
+		}
+	}
+#endif
+
 	while (!list_empty(tasks)) {
 		/*
 		 * We don't want to steal all, otherwise we may be treated likewise,
@@ -11540,7 +11693,7 @@ static int detach_tasks(struct lb_env *env)
 
 		case migrate_misfit:
 			/* This is not a misfit task */
-			if (task_fits_cpu(p, env->src_cpu))
+			if (fair_task_fits_cpu(p, env->src_cpu))
 				goto next;
 
 			env->imbalance = 0;
@@ -16038,6 +16191,10 @@ static unsigned int get_rr_interval_fair(struct rq *rq, struct task_struct *task
 	return rr_interval;
 }
 
+#ifdef CONFIG_SCHED_VCAP
+#include "vcap.c"
+#endif
+
 /*
  * All the scheduling class methods:
  */
@@ -16053,7 +16210,11 @@ DEFINE_SCHED_CLASS(fair) = {
 	.put_prev_task		= put_prev_task_fair,
 	.set_next_task          = set_next_task_fair,
 
+#ifdef CONFIG_SCHED_VCAP
+	.select_task_rq		= vcap_fair_select_task_rq,
+#else
 	.select_task_rq		= select_task_rq_fair,
+#endif
 	.migrate_task_rq	= migrate_task_rq_fair,
 
 	.rq_online		= rq_online_fair,

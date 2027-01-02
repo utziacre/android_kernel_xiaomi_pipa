@@ -124,6 +124,8 @@
 	wcd938x: audio-codec {
 		compatible = "qcom,wcd9380-codec";
 		reset-gpios = <&tlmm 32 GPIO_ACTIVE_LOW>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&wcd938x_reset_default>;
 		vdd-buck-supply = <&vreg_s4a_1p8>;
 		vdd-rxtx-supply = <&vreg_s4a_1p8>;
 		vdd-io-supply = <&vreg_s4a_1p8>;
@@ -836,13 +838,28 @@
 
 &lpass_tlmm {
 	status = "okay";
+
+	dmic23_active: dmic23-active-state {
+		clk-pins {
+			pins = "gpio8";
+			function = "dmic2_clk";
+			drive-strength = <8>;
+			output-high;
+		};
+
+		data-pins {
+			pins = "gpio9";
+			function = "dmic2_data";
+			drive-strength = <8>;
+		};
+	};
 };
 
 &vamacro {
 	status = "okay";
 	qcom,dmic-sample-rate = <2400000>;
 	pinctrl-names = "default";
-	pinctrl-0 = <&dmic01_active>;
+	pinctrl-0 = <&dmic01_active>, <&dmic23_active>;
 };
 
 &rxmacro {
@@ -1002,6 +1019,13 @@
 
 &tlmm {
 	gpio-reserved-ranges = <40 4>;
+
+	wcd938x_reset_default: wcd938x-reset-default-state {
+		pins = "gpio32";
+		function = "gpio";
+		drive-strength = <16>;
+		output-high;
+	};
 
 	pipa_tdm: pipa-tdm-state {
 		clock-pins {

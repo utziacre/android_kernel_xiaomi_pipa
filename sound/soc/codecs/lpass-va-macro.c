@@ -601,16 +601,20 @@ static int va_macro_tx_mixer_put(struct snd_kcontrol *kcontrol,
 	struct va_macro *va = snd_soc_component_get_drvdata(component);
 
 	if (enable) {
-		set_bit(dec_id, &va->active_ch_mask[dai_id]);
+		if (test_and_set_bit(dec_id, &va->active_ch_mask[dai_id]))
+			return 0;
+
 		va->active_ch_cnt[dai_id]++;
 	} else {
-		clear_bit(dec_id, &va->active_ch_mask[dai_id]);
+		if (!test_and_clear_bit(dec_id, &va->active_ch_mask[dai_id]))
+			return 0;
+
 		va->active_ch_cnt[dai_id]--;
 	}
 
 	snd_soc_dapm_mixer_update_power(widget->dapm, kcontrol, enable, update);
 
-	return 0;
+	return 1;
 }
 
 static int va_dmic_clk_enable(struct snd_soc_component *component,

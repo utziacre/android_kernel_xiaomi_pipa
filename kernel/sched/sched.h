@@ -292,7 +292,7 @@ static inline unsigned long sched_weight_to_cgroup(unsigned long weight)
 
 static inline bool dl_entity_is_special(const struct sched_dl_entity *dl_se)
 {
-#ifdef CONFIG_CPU_FREQ_GOV_SCHEDUTIL
+#if defined(CONFIG_CPU_FREQ_GOV_SCHEDUTIL) || defined(CONFIG_CPU_FREQ_GOV_SCHEDCVX)
 	return unlikely(dl_se->flags & SCHED_FLAG_SUGOV);
 #else
 	return false;
@@ -3697,9 +3697,36 @@ unsigned long effective_cpu_util(int cpu, unsigned long util_cfs,
 				 unsigned long *min,
 				 unsigned long *max);
 
+#ifdef CONFIG_CPU_FREQ_GOV_SCHEDUTIL
 unsigned long sugov_effective_cpu_perf(int cpu, unsigned long actual,
 				 unsigned long min,
 				 unsigned long max);
+#else
+static inline unsigned long sugov_effective_cpu_perf(int cpu, unsigned long actual,
+						     unsigned long min,
+						     unsigned long max)
+{
+	actual = map_util_perf(actual);
+	if (actual < max)
+		max = actual;
+	return max(min, max);
+}
+#endif
+
+#ifdef CONFIG_CPU_FREQ_GOV_SCHEDCVX
+bool scvx_try_effective_cpu_perf(int cpu, struct task_struct *tsk,
+				 unsigned long actual,
+				 unsigned long min, unsigned long max,
+				 unsigned long *out);
+#else
+static inline bool scvx_try_effective_cpu_perf(int cpu, struct task_struct *tsk,
+					       unsigned long actual,
+					       unsigned long min, unsigned long max,
+					       unsigned long *out)
+{
+	return false;
+}
+#endif
 
 
 /*
@@ -3901,7 +3928,8 @@ unsigned long scale_irq_capacity(unsigned long util, unsigned long irq, unsigned
 
 extern void __setparam_fair(struct task_struct *p, const struct sched_attr *attr);
 
-#if defined(CONFIG_ENERGY_MODEL) && defined(CONFIG_CPU_FREQ_GOV_SCHEDUTIL)
+#if defined(CONFIG_ENERGY_MODEL) && \
+	(defined(CONFIG_CPU_FREQ_GOV_SCHEDUTIL) || defined(CONFIG_CPU_FREQ_GOV_SCHEDCVX))
 
 #define perf_domain_span(pd) (to_cpumask(((pd)->em_pd->cpus)))
 

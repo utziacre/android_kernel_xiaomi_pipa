@@ -9762,7 +9762,8 @@ eenv_pd_max_util(struct energy_env *eenv, struct cpumask *pd_cpus,
 				max = max(max, uclamp_eff_value(p, UCLAMP_MAX));
 		}
 
-		eff_util = sugov_effective_cpu_perf(cpu, eff_util, min, max);
+		if (!scvx_try_effective_cpu_perf(cpu, tsk, eff_util, min, max, &eff_util))
+			eff_util = sugov_effective_cpu_perf(cpu, eff_util, min, max);
 		max_util = max(max_util, eff_util);
 	}
 

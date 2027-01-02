@@ -3110,7 +3110,7 @@ static bool cpufreq_policy_is_good_for_eas(unsigned int cpu)
 		return false;
 	}
 
-	return sugov_is_governor(policy);
+	return sugov_is_governor(policy) || scvx_is_governor(policy);
 }
 
 bool cpufreq_ready_for_eas(const struct cpumask *cpu_mask)

@@ -68,6 +68,10 @@
 # include "cpufreq_schedutil.c"
 #endif
 
+#ifdef CONFIG_CPU_FREQ_GOV_SCHEDCVX
+# include "cpufreq_schedcvx.c"
+#endif
+
 #include "debug.c"
 
 #ifdef CONFIG_SCHEDSTATS

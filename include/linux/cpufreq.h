@@ -671,6 +671,15 @@ static inline bool sugov_is_governor(struct cpufreq_policy *policy)
 }
 #endif
 
+#ifdef CONFIG_CPU_FREQ_GOV_SCHEDCVX
+bool scvx_is_governor(struct cpufreq_policy *policy);
+#else
+static inline bool scvx_is_governor(struct cpufreq_policy *policy)
+{
+	return false;
+}
+#endif
+
 static inline void cpufreq_policy_apply_limits(struct cpufreq_policy *policy)
 {
 	if (policy->max < policy->cur)

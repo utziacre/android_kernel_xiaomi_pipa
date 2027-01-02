@@ -3548,7 +3548,6 @@ extern void cfs_bandwidth_usage_dec(void);
 #define NOHZ_STATS_KICK_BIT	1
 #define NOHZ_NEWILB_KICK_BIT	2
 #define NOHZ_NEXT_KICK_BIT	3
-#define NOHZ_MISFIT_KICK_BIT	4
 
 /* Run sched_balance_domains() */
 #define NOHZ_BALANCE_KICK	BIT(NOHZ_BALANCE_KICK_BIT)
@@ -3558,8 +3557,6 @@ extern void cfs_bandwidth_usage_dec(void);
 #define NOHZ_NEWILB_KICK	BIT(NOHZ_NEWILB_KICK_BIT)
 /* Update nohz.next_balance */
 #define NOHZ_NEXT_KICK		BIT(NOHZ_NEXT_KICK_BIT)
-/* Force immediate asym-capacity misfit pull */
-#define NOHZ_MISFIT_KICK	BIT(NOHZ_MISFIT_KICK_BIT)
 
 #define NOHZ_KICK_MASK		(NOHZ_BALANCE_KICK | NOHZ_STATS_KICK | NOHZ_NEXT_KICK)
 

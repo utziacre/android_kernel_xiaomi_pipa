@@ -586,9 +586,7 @@ struct sched_entity {
 	unsigned char			sched_delayed;
 	unsigned char			rel_deadline;
 	unsigned char			custom_slice;
-	u16				burst_avg_us;
-	u8				wakeup_urgency;
-	u8				_se_pad;
+					/* hole */
 
 	u64				exec_start;
 	u64				sum_exec_runtime;

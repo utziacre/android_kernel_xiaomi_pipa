@@ -107,13 +107,6 @@ EXPORT_SYMBOL_GPL(sysctl_sched_base_slice);
 static unsigned int normalized_sysctl_sched_base_slice	= 700000ULL;
 
 /*
- * Enable latency-criticality aware dynamic EEVDF virtual slices (0/1).
- * Short-burst interactive tasks receive shorter virtual slices to obtain
- * earlier EEVDF deadlines and trigger PREEMPT_SHORT against long batch hogs.
- */
-unsigned int sysctl_sched_lat_slice __read_mostly	= 1;
-
-/*
  * After fork, child runs first. If set to 0 (default) then
  * parent will (try to) run first.
  */
@@ -178,15 +171,6 @@ static const struct ctl_table sched_fair_sysctls[] = {
 		.maxlen         = sizeof(unsigned int),
 		.mode           = 0644,
 		.proc_handler   = proc_dointvec,
-	},
-	{
-		.procname       = "sched_lat_slice",
-		.data           = &sysctl_sched_lat_slice,
-		.maxlen         = sizeof(unsigned int),
-		.mode           = 0644,
-		.proc_handler   = proc_dointvec_minmax,
-		.extra1         = SYSCTL_ZERO,
-		.extra2         = SYSCTL_ONE,
 	},
 #ifdef CONFIG_CFS_BANDWIDTH
 	{
@@ -1335,64 +1319,6 @@ int sched_update_scaling(void)
 static void clear_buddies(struct cfs_rq *cfs_rq, struct sched_entity *se);
 
 /*
- * Compute a latency-criticality aware EEVDF virtual slice for a task based
- * on its EWMA execution burst length (burst_avg_us) and Android uclamp hint.
- * Short-burst interactive/rendering threads receive shorter slices (~0.7-1.4ms)
- * to gain earlier EEVDF deadlines and activate PREEMPT_SHORT against batch
- * hogs, while sustained CPU-bound tasks widen up to 1.5x base_slice (~4.2ms).
- */
-static inline u64 eevdf_task_slice(struct sched_entity *se)
-{
-	u64 base = sysctl_sched_base_slice;
-	struct task_struct *p;
-	u32 burst_us;
-	u64 slice;
-
-	if (!READ_ONCE(sysctl_sched_lat_slice) || !entity_is_task(se))
-		return base;
-
-	p = task_of(se);
-	if (unlikely(task_has_idle_policy(p) || p->policy == SCHED_BATCH))
-		return base + (base >> 1);
-
-	burst_us = se->burst_avg_us;
-	if (uclamp_eff_value(p, UCLAMP_MIN) > 0)
-		burst_us >>= 1;
-
-	if (burst_us < 700)
-		slice = max_t(u64, base >> 2, 500000ULL);
-	else if (burst_us < 1500)
-		slice = max_t(u64, base >> 1, 700000ULL);
-	else if (burst_us < 4000)
-		slice = base;
-	else
-		slice = base + (base >> 1);
-
-	if (READ_ONCE(se->wakeup_urgency))
-		slice = min(slice, max_t(u64, base >> 1, 700000ULL));
-
-	return slice;
-}
-
-static inline bool waker_is_latency_critical(struct task_struct *waker, int sync)
-{
-	if (!READ_ONCE(sysctl_sched_lat_slice) || in_interrupt())
-		return false;
-
-	if (rt_or_dl_task(waker))
-		return true;
-
-	if (uclamp_is_used() && uclamp_eff_value(waker, UCLAMP_MIN) > 0)
-		return true;
-
-	if (sync && fair_policy(waker->policy) &&
-	    READ_ONCE(waker->se.slice) < READ_ONCE(sysctl_sched_base_slice))
-		return true;
-
-	return false;
-}
-
-/*
  * XXX: strictly: vd_i += N*r_i/w_i such that: vd_i > ve_i
  * this is probably good enough.
  */
@@ -1401,23 +1327,13 @@ static bool update_deadline(struct cfs_rq *cfs_rq, struct sched_entity *se)
 	if (vruntime_cmp(se->vruntime, "<", se->deadline))
 		return false;
 
-	if (entity_is_task(se)) {
-		u32 slice_us = (u32)min_t(u64, se->slice >> 10, 32768U);
-
-		se->burst_avg_us = (u16)min_t(u32, 32768U,
-					      (u32)se->burst_avg_us + slice_us);
-		/* Inherited wakeup urgency lasts at most one slice */
-		if (se->wakeup_urgency)
-			WRITE_ONCE(se->wakeup_urgency, 0);
-	}
-
 	/*
 	 * For EEVDF the virtual time slope is determined by w_i (iow.
 	 * nice) while the request time r_i is determined by
-	 * sysctl_sched_base_slice (modulated by latency-criticality slice).
+	 * sysctl_sched_base_slice.
 	 */
 	if (!se->custom_slice)
-		se->slice = eevdf_task_slice(se);
+		se->slice = sysctl_sched_base_slice;
 
 	/*
 	 * EEVDF: vd_i = ve_i + r_i / w_i
@@ -6173,18 +6089,9 @@ static inline void util_est_update(struct sched_entity *se)
 	 * Where 'w' is the weight of new samples, which is configured to be
 	 * 0.25, thus making w=1/4 ( >>= UTIL_EST_WEIGHT_SHIFT)
 	 */
-	{
-		unsigned int shift = UTIL_EST_WEIGHT_SHIFT;
-
-		if (entity_is_task(se) && READ_ONCE(sysctl_sched_lat_slice) &&
-		    ((uclamp_is_used() && uclamp_eff_value(task_of(se), UCLAMP_MIN) > 0) ||
-		     READ_ONCE(se->slice) < READ_ONCE(sysctl_sched_base_slice)))
-			shift = UTIL_EST_WEIGHT_SHIFT + 1;
-
-		ewma <<= shift;
-		ewma  -= last_ewma_diff;
-		ewma >>= shift;
-	}
+	ewma <<= UTIL_EST_WEIGHT_SHIFT;
+	ewma  -= last_ewma_diff;
+	ewma >>= UTIL_EST_WEIGHT_SHIFT;
 done:
 	ewma |= UTIL_AVG_UNCHANGED;
 	WRITE_ONCE(se->avg.util_est, ewma);
@@ -6555,7 +6462,7 @@ place_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
 	s64 lag = 0;
 
 	if (!se->custom_slice)
-		se->slice = eevdf_task_slice(se);
+		se->slice = sysctl_sched_base_slice;
 	vslice = calc_delta_fair(se->slice, se);
 
 	if (flags & ENQUEUE_QUEUED)
@@ -6828,16 +6735,8 @@ dequeue_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
 		if (task_on_rq_migrating(task_of(se)))
 			action |= DO_DETACH;
 
-		if ((flags & DEQUEUE_SLEEP) && !(flags & DEQUEUE_DELAYED)) {
-			u32 run_us = (u32)min_t(u64,
-						(se->sum_exec_runtime - se->prev_sum_exec_runtime) >> 10,
-						32768U);
-
+		if ((flags & DEQUEUE_SLEEP) && !(flags & DEQUEUE_DELAYED))
 			action |= UPDATE_UTIL_EST;
-			se->burst_avg_us = (u16)(((u32)se->burst_avg_us * 3 + run_us) >> 2);
-			if (se->wakeup_urgency)
-				WRITE_ONCE(se->wakeup_urgency, 0);
-		}
 	}
 
 	/*
@@ -8324,27 +8223,14 @@ requeue_delayed_entity(struct cfs_rq *cfs_rq, struct sched_entity *se)
 	WARN_ON_ONCE(!se->sched_delayed);
 	WARN_ON_ONCE(!se->on_rq);
 
-	{
-		bool lag_reset = update_entity_lag(cfs_rq, se);
-		bool urgency_requeue = READ_ONCE(se->wakeup_urgency) &&
-				       !se->custom_slice &&
-				       se->slice > eevdf_task_slice(se);
-
-		if (lag_reset || urgency_requeue) {
-			cfs_rq->h_nr_queued--;
-			if (se != cfs_rq->curr)
-				__dequeue_entity(cfs_rq, se);
-			if (lag_reset) {
-				place_entity(cfs_rq, se, 0);
-			} else {
-				se->slice = eevdf_task_slice(se);
-				se->deadline = se->vruntime +
-					       calc_delta_fair(se->slice, se);
-			}
-			if (se != cfs_rq->curr)
-				__enqueue_entity(cfs_rq, se);
-			cfs_rq->h_nr_queued++;
-		}
+	if (update_entity_lag(cfs_rq, se)) {
+		cfs_rq->h_nr_queued--;
+		if (se != cfs_rq->curr)
+			__dequeue_entity(cfs_rq, se);
+		place_entity(cfs_rq, se, 0);
+		if (se != cfs_rq->curr)
+			__enqueue_entity(cfs_rq, se);
+		cfs_rq->h_nr_queued++;
 	}
 
 	update_load_avg(cfs_rq, se, 0);
@@ -9970,14 +9856,7 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 	if (sync && cpu_rq(cpu)->nr_running == 1 &&
 	    cpumask_test_cpu(cpu, p->cpus_ptr) &&
 	    task_fits_cpu(p, cpu)) {
-		bool trap_small = READ_ONCE(sysctl_sched_lat_slice) &&
-				  arch_scale_cpu_capacity(cpu) < arch_scale_cpu_capacity(prev_cpu) &&
-				  (p_util_min > 0 ||
-				   READ_ONCE(p->se.wakeup_urgency) ||
-				   READ_ONCE(p->se.slice) < READ_ONCE(sysctl_sched_base_slice));
-
-		if (!trap_small)
-			return cpu;
+		return cpu;
 	}
 
 	/*
@@ -10175,11 +10054,6 @@ select_task_rq_fair(struct task_struct *p, int prev_cpu, int wake_flags)
 	lockdep_assert_held(&p->pi_lock);
 	if (wake_flags & WF_TTWU) {
 		record_wakee(p);
-
-		if (normal_policy(p->policy) && !(p->flags & PF_KTHREAD) &&
-		    !p->se.custom_slice &&
-		    waker_is_latency_critical(current, sync))
-			WRITE_ONCE(p->se.wakeup_urgency, 1);
 
 		if ((wake_flags & WF_CURRENT_CPU) &&
 		    cpumask_test_cpu(cpu, p->cpus_ptr))
@@ -14741,25 +14615,6 @@ static void nohz_balancer_kick(struct rq *rq)
 	    time_after(now, READ_ONCE(nohz.next_blocked)))
 		flags = NOHZ_STATS_KICK;
 
-	if (READ_ONCE(sysctl_sched_lat_slice) && check_misfit_status(rq)) {
-		unsigned long cur_cap = arch_scale_cpu_capacity(cpu);
-		unsigned long max_cap = READ_ONCE(rq->curr->max_allowed_capacity);
-		int i;
-
-		if (!max_cap)
-			max_cap = SCHED_CAPACITY_SCALE;
-
-		for_each_cpu(i, nohz.idle_cpus_mask) {
-			unsigned long cap = arch_scale_cpu_capacity(i);
-
-			if (cap > cur_cap && cap <= max_cap) {
-				flags = NOHZ_STATS_KICK | NOHZ_BALANCE_KICK |
-					NOHZ_MISFIT_KICK;
-				goto out;
-			}
-		}
-	}
-
 	/*
 	 * Most of the time system is not 100% busy. i.e nohz.nr_cpus > 0
 	 * Skip the read if time is not due.
@@ -14976,23 +14831,6 @@ static bool update_nohz_stats(struct rq *rq)
 	return rq->has_blocked_load;
 }
 
-static inline bool sd_has_smaller_group(struct sched_domain *sd,
-					unsigned long my_cap)
-{
-	struct sched_group *sg;
-
-	if (unlikely(!sd->groups))
-		return false;
-
-	sg = sd->groups->next;
-	while (sg != sd->groups) {
-		if (sg->sgc->min_capacity < my_cap)
-			return true;
-		sg = sg->next;
-	}
-	return false;
-}
-
 /*
  * Internal function that runs load balance for all idle CPUs. The load balance
  * can be a simple update of blocked load or a complete load balance with
@@ -15003,7 +14841,6 @@ static void _nohz_idle_balance(struct rq *this_rq, unsigned int flags)
 	/* Earliest time when we have to do rebalance again */
 	unsigned long now = jiffies;
 	unsigned long next_balance = now + 60*HZ;
-	bool misfit_kick = !!(flags & NOHZ_MISFIT_KICK);
 	bool has_blocked_load = false;
 	int update_next_balance = 0;
 	int this_cpu = this_rq->cpu;
@@ -15063,45 +14900,15 @@ static void _nohz_idle_balance(struct rq *this_rq, unsigned int flags)
 		 * If time for next balance is due,
 		 * do the balance.
 		 */
-		{
-			bool balanced = false;
+		if (time_after_eq(jiffies, rq->next_balance)) {
+			struct rq_flags rf;
 
-			if (time_after_eq(jiffies, rq->next_balance)) {
-				struct rq_flags rf;
+			rq_lock_irqsave(rq, &rf);
+			update_rq_clock(rq);
+			rq_unlock_irqrestore(rq, &rf);
 
-				rq_lock_irqsave(rq, &rf);
-				update_rq_clock(rq);
-				rq_unlock_irqrestore(rq, &rf);
-
-				if (flags & NOHZ_BALANCE_KICK) {
-					sched_balance_domains(rq, CPU_IDLE);
-					balanced = true;
-				}
-			}
-
-			if (misfit_kick && idle_cpu(balance_cpu)) {
-				struct sched_domain *sd;
-				int continue_balancing = 1;
-
-				rcu_read_lock();
-				sd = rcu_dereference(per_cpu(sd_asym_cpucapacity,
-							     balance_cpu));
-				if (sd && (!balanced || sd->last_balance != jiffies) &&
-				    sd_has_smaller_group(sd, arch_scale_cpu_capacity(balance_cpu))) {
-					if (!balanced) {
-						struct rq_flags rf;
-
-						rq_lock_irqsave(rq, &rf);
-						update_rq_clock(rq);
-						rq_unlock_irqrestore(rq, &rf);
-					}
-					if (sched_balance_rq(balance_cpu, rq, sd, CPU_IDLE,
-							     &continue_balancing))
-						misfit_kick = false;
-					sd->last_balance = jiffies;
-				}
-				rcu_read_unlock();
-			}
+			if (flags & NOHZ_BALANCE_KICK)
+				sched_balance_domains(rq, CPU_IDLE);
 		}
 
 		if (time_after(next_balance, rq->next_balance)) {

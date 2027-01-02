@@ -408,6 +408,41 @@ int irq_set_affinity_locked(struct irq_data *data, const struct cpumask *mask,
 	return ret;
 }
 
+#ifdef CONFIG_SCHED_VCAP_IRQBALANCE
+/* Caller holds the CPU read lock. Never claim ownership of explicit masks. */
+int irq_vcap_move(unsigned int irq, int from, int to)
+{
+	struct irq_desc *desc;
+	struct irq_data *d;
+	unsigned long flags;
+	int ret = -EBUSY;
+
+	irq_lock_sparse();
+	desc = irq_to_desc(irq);
+	if (!desc)
+		goto out;
+
+	raw_spin_lock_irqsave(&desc->lock, flags);
+	d = irq_desc_get_irq_data(desc);
+	if (desc->action && __irq_can_set_affinity(desc) &&
+	    irqd_is_activated(d) && !irqd_irq_disabled(d) &&
+	    !irqd_affinity_is_managed(d) && !irqd_affinity_was_set(d) &&
+	    !irqd_is_setaffinity_pending(d) && cpu_online(to) &&
+	    cpumask_test_cpu(from, irq_data_get_effective_affinity_mask(d)) &&
+	    cpumask_test_cpu(to, irq_default_affinity) &&
+	    (!desc->affinity_hint || cpumask_empty(desc->affinity_hint) ||
+	     cpumask_test_cpu(to, desc->affinity_hint))) {
+		ret = irq_set_affinity_locked(d, cpumask_of(to), false);
+		/* Only subsequent driver/admin writes should exclude this IRQ. */
+		irqd_clear(d, IRQD_AFFINITY_SET);
+	}
+	raw_spin_unlock_irqrestore(&desc->lock, flags);
+out:
+	irq_unlock_sparse();
+	return ret;
+}
+#endif
+
 /**
  * irq_update_affinity_desc - Update affinity management for an interrupt
  * @irq:	The interrupt number to update
@@ -600,6 +635,7 @@ int irq_setup_affinity(struct irq_desc *desc)
 {
 	struct cpumask *set = irq_default_affinity;
 	int node = irq_desc_get_node(desc);
+	bool keep_affinity = false;
 
 	static DEFINE_RAW_SPINLOCK(mask_lock);
 	static struct cpumask mask;
@@ -616,10 +652,12 @@ int irq_setup_affinity(struct irq_desc *desc)
 	if (irqd_affinity_is_managed(&desc->irq_data) ||
 	    irqd_has_set(&desc->irq_data, IRQD_AFFINITY_SET)) {
 		if (cpumask_intersects(desc->irq_common_data.affinity,
-				       cpu_online_mask))
+				       cpu_online_mask)) {
 			set = desc->irq_common_data.affinity;
-		else
+			keep_affinity = true;
+		} else {
 			irqd_clear(&desc->irq_data, IRQD_AFFINITY_SET);
+		}
 	}
 
 	cpumask_and(&mask, cpu_online_mask, set);
@@ -633,6 +671,19 @@ int irq_setup_affinity(struct irq_desc *desc)
 		if (cpumask_intersects(&mask, nodemask))
 			cpumask_and(&mask, &mask, nodemask);
 	}
+
+	if (!keep_affinity && IS_ENABLED(CONFIG_SCHED_VCAP_IRQBALANCE)) {
+		int cpu;
+
+		if (desc->affinity_hint &&
+		    cpumask_intersects(&mask, desc->affinity_hint))
+			cpumask_and(&mask, &mask, desc->affinity_hint);
+
+		cpu = vcap_irq_select_initial_cpu(&mask);
+		if (cpu >= 0 && cpumask_test_cpu(cpu, &mask))
+			cpumask_copy(&mask, cpumask_of(cpu));
+	}
+
 	return irq_do_set_affinity(&desc->irq_data, &mask, false);
 }
 #else

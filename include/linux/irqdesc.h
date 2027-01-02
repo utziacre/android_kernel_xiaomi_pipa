@@ -21,9 +21,13 @@ struct pt_regs;
 /**
  * struct irqstat - interrupt statistics
  * @cnt:	real-time interrupt count
+ * @handler_work_ns: hard IRQ time scaled to a full-capacity CPU for VCAP
  * @ref:	snapshot of interrupt count
  */
 struct irqstat {
+#ifdef CONFIG_SCHED_VCAP_IRQBALANCE
+	u64		handler_work_ns;
+#endif
 	unsigned int	cnt;
 #ifdef CONFIG_GENERIC_IRQ_STAT_SNAPSHOT
 	unsigned int	ref;

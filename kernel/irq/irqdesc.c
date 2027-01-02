@@ -12,6 +12,8 @@
 #include <linux/export.h>
 #include <linux/interrupt.h>
 #include <linux/kernel_stat.h>
+#include <linux/sched/clock.h>
+#include <linux/sched/topology.h>
 #include <linux/maple_tree.h>
 #include <linux/irqdomain.h>
 #include <linux/sysfs.h>
@@ -674,6 +676,25 @@ int handle_irq_desc(struct irq_desc *desc)
 	if (WARN_ON_ONCE(!in_hardirq() && irqd_is_handle_enforce_irqctx(data)))
 		return -EPERM;
 
+#ifdef CONFIG_SCHED_VCAP_IRQBALANCE
+	/* Include child dispatch in the cost of a chained parent SPI. */
+	if (in_hardirq() && irqd_can_balance(data) && !irqd_affinity_is_managed(data) &&
+	    !irqd_affinity_was_set(data) && desc->kstat_irqs) {
+		struct irqstat *stat = this_cpu_ptr(desc->kstat_irqs);
+		int cpu = raw_smp_processor_id();
+		u64 start = local_clock(), work;
+
+		generic_handle_irq_desc(desc);
+		/* Match update_irq_load_avg() at service time, before DVFS
+		 * or an affinity change can alter the observed capacity.
+		 */
+		work = local_clock() - start;
+		work = (work * arch_scale_freq_capacity(cpu)) >> SCHED_CAPACITY_SHIFT;
+		work = (work * arch_scale_cpu_capacity(cpu)) >> SCHED_CAPACITY_SHIFT;
+		WRITE_ONCE(stat->handler_work_ns, stat->handler_work_ns + work);
+		return 0;
+	}
+#endif
 	generic_handle_irq_desc(desc);
 	return 0;
 }

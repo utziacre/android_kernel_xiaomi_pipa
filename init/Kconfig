@@ -964,6 +964,27 @@ config SCHED_VCAP
 
 	  If unsure, say N.
 
+config SCHED_VCAP_IRQBALANCE
+	bool "VCAP-aware in-kernel IRQ initial placement and balancing"
+	depends on SMP && ENERGY_MODEL
+	help
+	  Enable an in-kernel IRQ placement and balancing engine modeled on
+	  Virtual-Capacity / Virtual-Delay social potential.
+
+	  It handles both initial CPU selection in irq_setup_affinity() (so
+	  newly activated and chained SPIs spread across the smallest capacity
+	  tier instead of piling onto CPU0) and low-frequency deferrable
+	  runtime balancing using energy-model costs, 100% IRQ preemption
+	  externality, measured handler runtime and affinity update cost.
+
+	  With CONFIG_SCHED_VCAP it shares CPU power and delay feedback.
+	  Otherwise it uses the smallest domain as a reference.
+
+	  When enabled, it can be toggled at runtime via
+	  /proc/sys/kernel/sched_vcap_irqbalance.
+
+	  If unsure, say N.
+
 endmenu
 
 #

@@ -701,6 +701,16 @@ void irq_chip_pre_redirect_parent(struct irq_data *data);
 int irq_chip_redirect_set_affinity(struct irq_data *data, const struct cpumask *dest, bool force);
 #endif
 
+#if defined(CONFIG_SMP) && defined(CONFIG_SCHED_VCAP_IRQBALANCE)
+int vcap_irq_select_initial_cpu(const struct cpumask *mask);
+int irq_vcap_move(unsigned int irq, int from, int to);
+#else
+static inline int vcap_irq_select_initial_cpu(const struct cpumask *mask)
+{
+	return -1;
+}
+#endif
+
 /* Disable or mask interrupts during a kernel kexec */
 extern void machine_kexec_mask_interrupts(void);
 

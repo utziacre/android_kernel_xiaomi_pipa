@@ -16,6 +16,11 @@
 static inline void chained_irq_enter(struct irq_chip *chip,
 				     struct irq_desc *desc)
 {
+#ifdef CONFIG_SCHED_VCAP_IRQBALANCE
+	if (likely(desc->kstat_irqs))
+		__this_cpu_inc(desc->kstat_irqs->cnt);
+#endif
+
 	/* FastEOI controllers require no action on entry. */
 	if (chip->irq_eoi)
 		return;

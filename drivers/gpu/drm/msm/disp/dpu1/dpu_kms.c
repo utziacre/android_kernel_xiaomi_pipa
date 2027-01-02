@@ -76,7 +76,6 @@ static bool dpu_kms_try_refresh_commit(struct msm_kms *kms,
 			continue;
 		if (++changed != 1 || !old->active || !new->active ||
 		    new->active_changed || new->connectors_changed ||
-		    !!old->ctm != !!new->ctm ||
 		    old->encoder_mask != new->encoder_mask ||
 		    hweight32(new->encoder_mask) != 1)
 			return false;

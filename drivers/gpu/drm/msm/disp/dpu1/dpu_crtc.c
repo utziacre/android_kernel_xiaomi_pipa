@@ -1433,7 +1433,10 @@ static struct msm_display_topology dpu_crtc_get_topology(
 	else
 		topology.num_lm = 1;
 
-	if (crtc_state->ctm || crtc_state->gamma_lut)
+	if (crtc_state->ctm || crtc_state->gamma_lut ||
+	    (of_machine_is_compatible("xiaomi,pipa") &&
+	     dpu_kms->catalog->dspp_count >= topology.num_lm &&
+	     !topology.cwb_enabled))
 		topology.num_dspp = topology.num_lm;
 
 	return topology;

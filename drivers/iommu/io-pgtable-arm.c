@@ -755,6 +755,11 @@ static size_t __arm_lpae_unmap(struct arm_lpae_io_pgtable *data,
 
 	/* If the size matches this level, we're in the right place */
 	if (size == ARM_LPAE_BLOCK_SIZE(lvl, data)) {
+		arm_lpae_iopte freed_tables[16];
+		unsigned long flush_start = 0, flush_end = 0;
+		unsigned int n_freed = 0, k;
+		bool has_leaf = false;
+
 		max_entries = arm_lpae_max_entries(unmap_idx_start, data);
 		num_entries = min_t(int, pgcount, max_entries);
 
@@ -769,28 +774,51 @@ static size_t __arm_lpae_unmap(struct arm_lpae_io_pgtable *data,
 			if (!iopte_leaf(pte, lvl, iop->fmt)) {
 				__arm_lpae_clear_pte(&ptep[i], &iop->cfg, 1);
 
-				/* Also flush any partial walks */
-				io_pgtable_tlb_flush_walk(iop, iova + i * size, size,
-							  ARM_LPAE_GRANULE(data));
-				__arm_lpae_free_pgtable(data, lvl + 1,
-							iopte_deref(pte, data), gather);
-			} else if (iop->cfg.put_pages) {
-				/*
-				 * put_pages() may release the page before it returns,
-				 * so the PTE is cleared and its invalidation queued
-				 * first.
-				 */
-				__arm_lpae_clear_pte(&ptep[i], &iop->cfg, 1);
-				if (gather && !iommu_iotlb_gather_queued(gather))
-					io_pgtable_tlb_add_page(iop, gather,
-								iova + i * size, size);
-				io_pgtable_put_pages(iop, iopte_to_paddr(pte, data),
-						     size, gather);
+				if (!n_freed)
+					flush_start = iova + i * size;
+				flush_end = iova + (i + 1) * size;
+				freed_tables[n_freed++] = pte;
+
+				if (n_freed == ARRAY_SIZE(freed_tables)) {
+					io_pgtable_tlb_flush_walk(iop, flush_start,
+								  flush_end - flush_start,
+								  ARM_LPAE_GRANULE(data));
+					for (k = 0; k < n_freed; k++)
+						__arm_lpae_free_pgtable(data, lvl + 1,
+									iopte_deref(freed_tables[k], data),
+									gather);
+					n_freed = 0;
+				}
+			} else {
+				has_leaf = true;
+				if (iop->cfg.put_pages) {
+					/*
+					 * put_pages() may release the page before it returns,
+					 * so the PTE is cleared and its invalidation queued
+					 * first.
+					 */
+					__arm_lpae_clear_pte(&ptep[i], &iop->cfg, 1);
+					if (gather && !iommu_iotlb_gather_queued(gather))
+						io_pgtable_tlb_add_page(iop, gather,
+									iova + i * size, size);
+					io_pgtable_put_pages(iop, iopte_to_paddr(pte, data),
+							     size, gather);
+				}
 			}
 		}
 
-		/* Clear the remaining entries, the loop above did it with put_pages() */
-		if (!iop->cfg.put_pages) {
+		if (n_freed) {
+			io_pgtable_tlb_flush_walk(iop, flush_start,
+						  flush_end - flush_start,
+						  ARM_LPAE_GRANULE(data));
+			for (k = 0; k < n_freed; k++)
+				__arm_lpae_free_pgtable(data, lvl + 1,
+							iopte_deref(freed_tables[k], data),
+							gather);
+		}
+
+		/* Clear the remaining leaf entries, the loop above did it with put_pages() */
+		if (has_leaf && !iop->cfg.put_pages) {
 			__arm_lpae_clear_pte(ptep, &iop->cfg, i);
 
 			if (gather && !iommu_iotlb_gather_queued(gather))

@@ -91,6 +91,8 @@ static void _tlb_flush_walk(unsigned long iova, size_t size,
 static void _tlb_add_page(struct iommu_iotlb_gather *gather,
 		unsigned long iova, size_t granule, void *cookie)
 {
+	if (gather)
+		gather->pgsize = granule;
 }
 
 static const struct iommu_flush_ops kgsl_iopgtbl_tlb_ops = {
@@ -260,7 +262,7 @@ out_set_count:
 }
 
 static int _iopgtbl_unmap_pages(struct kgsl_iommu_pt *pt, u64 gpuaddr,
-		size_t size)
+		size_t size, struct iommu_iotlb_gather *gather)
 {
 	struct io_pgtable_ops *ops = pt->pgtbl_ops;
 	size_t unmapped = 0;
@@ -274,7 +276,7 @@ static int _iopgtbl_unmap_pages(struct kgsl_iommu_pt *pt, u64 gpuaddr,
 		if (size_to_unmap == 0)
 			break;
 		ret = ops->unmap_pages(ops, gpuaddr, size_to_unmap,
-				pgcount, NULL);
+				pgcount, gather);
 		if (ret == 0)
 			break;
 
@@ -319,9 +321,25 @@ static int _iopgtbl_unmap(struct kgsl_iommu_pt *pt, u64 gpuaddr, size_t size)
 	size_t unmapped;
 
 	if (IS_ENABLED(CONFIG_IOMMU_IO_PGTABLE_LPAE)) {
-		ret = _iopgtbl_unmap_pages(pt, gpuaddr, size);
+		struct iommu_iotlb_gather gather;
+
+		iommu_iotlb_gather_init(&gather);
+		ret = _iopgtbl_unmap_pages(pt, gpuaddr, size, &gather);
 		if (ret)
 			return ret;
+		/*
+		 * If every unmapped entry was a non-leaf table, io-pgtable-arm
+		 * already issued _tlb_flush_walk() (which invalidates and syncs
+		 * the user context). Avoid a redundant trailing user TLB flush.
+		 */
+		if (!gather.pgsize && pt->native_tlb && pt->cfg.iommu_dev) {
+			struct kgsl_iommu *iommu = &pt->base.mmu->iommu;
+
+			if (iommu->lpac_context.domain)
+				iommu_flush_iotlb_all(
+					to_iommu_domain(&iommu->lpac_context));
+			return 0;
+		}
 		goto flush;
 	}
 

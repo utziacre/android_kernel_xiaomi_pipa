@@ -1284,7 +1284,11 @@ bool dpu_encoder_can_refresh(struct drm_encoder *encoder,
 	struct dpu_encoder_virt *enc = to_dpu_encoder_virt(encoder);
 	struct msm_drm_private *priv = encoder->dev->dev_private;
 	struct dpu_kms *kms = to_dpu_kms(priv->kms);
-	struct dpu_global_state *global = dpu_kms_get_existing_global_state(kms);
+	struct drm_private_state *priv_state =
+		drm_atomic_get_new_private_obj_state(state, &kms->global_state);
+	struct dpu_global_state *global = priv_state ?
+		to_dpu_global_state(priv_state) :
+		dpu_kms_get_existing_global_state(kms);
 	struct drm_crtc_state *old_crtc_state, *new_crtc_state;
 	struct dpu_crtc_state *old_cstate, *new_cstate;
 	struct dpu_hw_blk *pp[MAX_CHANNELS_PER_ENC];

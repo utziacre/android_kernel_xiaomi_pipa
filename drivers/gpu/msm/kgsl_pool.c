@@ -187,6 +187,16 @@ struct kgsl_page_pool kgsl_pools[6];
 int kgsl_num_pools;
 static int kgsl_pool_max_pages;
 
+#define KGSL_POOL_PAGE_ZEROED		1UL
+#define KGSL_POOL_MAX_DIRTY_PAGES	16384 /* 64 MB in 4K pages */
+
+static DEFINE_SPINLOCK(kgsl_pool_dirty_lock);
+static LIST_HEAD(kgsl_pool_dirty_list);
+static atomic_t kgsl_pool_dirty_pages = ATOMIC_INIT(0);
+static struct workqueue_struct *kgsl_pool_recycle_wq;
+static struct work_struct kgsl_pool_recycle_work;
+static struct device *kgsl_pool_dev;
+
 /* Return the index of the pool for the specified order */
 static int kgsl_get_pool_index(int order)
 {
@@ -221,11 +231,13 @@ _kgsl_pool_add_page(struct kgsl_page_pool *pool, struct page *p)
 	 * somebody else has a reference to.
 	 */
 	if (WARN_ON(unlikely(page_count(p) > 1))) {
+		set_page_private(p, 0);
 		__free_pages(p, pool->pool_order);
 		return;
 	}
 
 	if (__kgsl_pool_add_page(pool, p)) {
+		set_page_private(p, 0);
 		__free_pages(p, pool->pool_order);
 		trace_kgsl_pool_free_page(pool->pool_order);
 		return;
@@ -348,6 +360,7 @@ _kgsl_pool_shrink(struct kgsl_page_pool *pool,
 		if (!page)
 			break;
 
+		set_page_private(page, 0);
 		__free_pages(page, pool->pool_order);
 		pcount += (1 << pool->pool_order);
 		trace_kgsl_pool_free_page(pool->pool_order);
@@ -356,17 +369,90 @@ _kgsl_pool_shrink(struct kgsl_page_pool *pool,
 	return pcount;
 }
 
+static unsigned long kgsl_pool_drain_dirty(int target_pages)
+{
+	unsigned long pcount = 0;
+
+	while (target_pages > 0) {
+		struct page *page;
+		int order;
+
+		spin_lock(&kgsl_pool_dirty_lock);
+		page = list_first_entry_or_null(&kgsl_pool_dirty_list,
+						struct page, lru);
+		if (page)
+			list_del_init(&page->lru);
+		spin_unlock(&kgsl_pool_dirty_lock);
+
+		if (!page)
+			break;
+
+		order = compound_order(page);
+		atomic_sub(1 << order, &kgsl_pool_dirty_pages);
+		set_page_private(page, 0);
+		__free_pages(page, order);
+		pcount += (1 << order);
+		target_pages -= (1 << order);
+		trace_kgsl_pool_free_page(order);
+	}
+
+	return pcount;
+}
+
+static void kgsl_pool_recycle_fn(struct work_struct *work)
+{
+	for (;;) {
+		struct page *page;
+		struct kgsl_page_pool *pool;
+		struct device *dev;
+		int order;
+
+		spin_lock(&kgsl_pool_dirty_lock);
+		page = list_first_entry_or_null(&kgsl_pool_dirty_list,
+						struct page, lru);
+		if (page)
+			list_del_init(&page->lru);
+		spin_unlock(&kgsl_pool_dirty_lock);
+
+		if (!page)
+			break;
+
+		order = compound_order(page);
+		atomic_sub(1 << order, &kgsl_pool_dirty_pages);
+
+		pool = _kgsl_get_pool_from_order(order);
+		dev = READ_ONCE(kgsl_pool_dev);
+		if (pool && dev &&
+		    (READ_ONCE(pool->page_count) < pool->max_pages) &&
+		    (!kgsl_pool_max_pages ||
+		     (kgsl_pool_size_total() < kgsl_pool_max_pages))) {
+			kgsl_zero_page(page, order, dev);
+			set_page_private(page, KGSL_POOL_PAGE_ZEROED);
+			_kgsl_pool_add_page(pool, page);
+		} else {
+			set_page_private(page, 0);
+			__free_pages(page, order);
+			trace_kgsl_pool_free_page(order);
+		}
+
+		cond_resched();
+	}
+}
+
 /*
  * This function removes number of pages specified by
  * target_pages from the total pool size.
  *
- * Remove target_pages from the pool, starting from higher order pool.
+ * Remove target_pages from the pool, starting from dirty pages then higher order pool.
  */
 static unsigned long
 kgsl_pool_reduce(int target_pages, bool exit)
 {
 	int i, ret;
 	unsigned long pcount = 0;
+
+	pcount = kgsl_pool_drain_dirty(target_pages);
+	target_pages -= pcount;
 
 	for (i = (kgsl_num_pools - 1); i >= 0; i--) {
 		if (target_pages <= 0)
@@ -495,10 +581,21 @@ int kgsl_pool_alloc_page(int *page_size, struct page **pages,
 	}
 
 	pool_idx = kgsl_get_pool_index(order);
+	if (unlikely(!READ_ONCE(kgsl_pool_dev)) && dev)
+		WRITE_ONCE(kgsl_pool_dev, dev);
+
 	page = _kgsl_pool_get_page(pool);
+	if (page != NULL) {
+		bool pre_zeroed = (page_private(page) == KGSL_POOL_PAGE_ZEROED);
+
+		set_page_private(page, 0);
+		if (pre_zeroed)
+			goto zeroed;
+		goto done;
+	}
 
 	/* Allocate a new page if not allocated from pool */
-	if (page == NULL) {
+	{
 		gfp_t gfp_mask = kgsl_gfp_mask(order);
 
 		page = alloc_pages(gfp_mask, order);
@@ -518,6 +615,7 @@ int kgsl_pool_alloc_page(int *page_size, struct page **pages,
 done:
 	kgsl_zero_page(page, order, dev);
 
+zeroed:
 	for (j = 0; j < (*page_size >> PAGE_SHIFT); j++) {
 		p = page + j;
 		pages[pcount] = p;
@@ -542,12 +640,26 @@ void kgsl_pool_free_page(struct page *page)
 		return;
 
 	page_order = compound_order(page);
+	set_page_private(page, 0);
 
 	if (!kgsl_pool_max_pages ||
 			(kgsl_pool_size_total() < kgsl_pool_max_pages)) {
 		pool = _kgsl_get_pool_from_order(page_order);
 		/* Use READ_ONCE to read page_count without holding list_lock */
 		if (pool && (READ_ONCE(pool->page_count) < pool->max_pages)) {
+			if (kgsl_pool_recycle_wq && READ_ONCE(kgsl_pool_dev) &&
+			    atomic_read(&kgsl_pool_dirty_pages) <
+					KGSL_POOL_MAX_DIRTY_PAGES &&
+			    page_count(page) == 1) {
+				spin_lock(&kgsl_pool_dirty_lock);
+				list_add_tail(&page->lru, &kgsl_pool_dirty_list);
+				spin_unlock(&kgsl_pool_dirty_lock);
+				atomic_add(1 << page_order,
+					   &kgsl_pool_dirty_pages);
+				queue_work(kgsl_pool_recycle_wq,
+					   &kgsl_pool_recycle_work);
+				return;
+			}
 			_kgsl_pool_add_page(pool, page);
 			return;
 		}
@@ -579,7 +691,8 @@ kgsl_pool_shrink_count_objects(struct shrinker *shrinker,
 	 * Return non-reserved pool size as we don't
 	 * want shrinker to free reserved pages.
 	 */
-	return kgsl_pool_size_nonreserved();
+	return kgsl_pool_size_nonreserved() +
+		atomic_read(&kgsl_pool_dirty_pages);
 }
 
 int kgsl_pool_reserved_get(void *data, u64 *val)
@@ -739,6 +852,10 @@ void kgsl_probe_page_pools(void)
 	kgsl_num_pools = index;
 	of_node_put(node);
 
+	INIT_WORK(&kgsl_pool_recycle_work, kgsl_pool_recycle_fn);
+	kgsl_pool_recycle_wq = alloc_workqueue("kgsl_pool_recycle",
+					       WQ_UNBOUND | WQ_MEM_RECLAIM, 1);
+
 	/* Initialize shrinker */
 	kgsl_pool_shrinker_init();
 }
@@ -746,6 +863,12 @@ void kgsl_probe_page_pools(void)
 void kgsl_exit_page_pools(void)
 {
 	int i;
+
+	if (kgsl_pool_recycle_wq) {
+		cancel_work_sync(&kgsl_pool_recycle_work);
+		destroy_workqueue(kgsl_pool_recycle_wq);
+		kgsl_pool_recycle_wq = NULL;
+	}
 
 	/* Release all pages in pools, if any.*/
 	kgsl_pool_reduce(INT_MAX, true);

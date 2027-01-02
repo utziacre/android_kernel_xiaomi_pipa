@@ -832,8 +832,17 @@ static int dpu_plane_atomic_check_nosspp(struct drm_plane *plane,
 		DPU_DEBUG_PLANE(pdpu, "Check plane state failed (%d)\n", ret);
 		return ret;
 	}
-	if (!new_plane_state->visible)
+	if (!new_plane_state->visible) {
+		if (dpu_use_virtual_planes) {
+			for (i = 0; i < PIPES_PER_PLANE; i++) {
+				pstate->pipe[i].sspp = NULL;
+				pstate->pipe[i].multirect_index = DPU_SSPP_RECT_SOLO;
+				pstate->pipe[i].multirect_mode = DPU_SSPP_MULTIRECT_NONE;
+				memset(&pstate->pipe_cfg[i], 0, sizeof(pstate->pipe_cfg[i]));
+			}
+		}
 		return 0;
+	}
 
 	pstate->stage = DPU_STAGE_0 + pstate->base.normalized_zpos;
 	if (pstate->stage >= pdpu->catalog->caps->max_mixer_blendstages) {
@@ -1599,6 +1608,20 @@ static void _dpu_plane_atomic_disable(struct drm_plane *plane)
 
 		trace_dpu_plane_disable(DRMID(plane), false,
 					pstate->pipe[i].multirect_mode);
+
+		/*
+		 * With virtual planes, SSPPs are dynamically reassigned across
+		 * planes in the same atomic commit and plane disable/update
+		 * callbacks run in plane-ID order. Never touch hardware
+		 * multirect registers through a stale SSPP pointer that may
+		 * already have been programmed by an active lower-ID plane.
+		 */
+		if (dpu_use_virtual_planes) {
+			pipe->sspp = NULL;
+			pipe->multirect_index = DPU_SSPP_RECT_SOLO;
+			pipe->multirect_mode = DPU_SSPP_MULTIRECT_NONE;
+			continue;
+		}
 
 		if (i % PIPES_PER_STAGE == 0)
 			continue;

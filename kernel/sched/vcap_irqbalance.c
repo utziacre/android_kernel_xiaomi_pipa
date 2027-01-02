@@ -261,7 +261,7 @@ static void vcap_irq_sample_irqs(unsigned int dt_ms)
 		int eff_cpu;
 		u32 cnt = 0;
 		u64 ns = 0;
-		bool can_balance, is_chained = false, eligible = false;
+		bool can_balance, is_chained = false, is_edge = false, eligible = false;
 		cpumask_t allowed;
 		irq_flow_handler_t flow_fn = NULL;
 		char name_buf[32] = "";
@@ -305,6 +305,7 @@ static void vcap_irq_sample_irqs(unsigned int dt_ms)
 								sizeof(name_buf));
 						else if (is_chained)
 							flow_fn = desc->handle_irq;
+						is_edge = !irqd_is_level_type(data);
 						eligible = true;
 					}
 				}
@@ -352,7 +353,8 @@ static void vcap_irq_sample_irqs(unsigned int dt_ms)
 		slot->prev_work_ns = ns;
 		slot->cur_cpu = eff_cpu;
 		slot->is_chained = is_chained;
-		slot->pinned = pin_gfx && vcap_irq_is_gfx_pinned(slot->name);
+		slot->pinned = is_edge ||
+			       (pin_gfx && vcap_irq_is_gfx_pinned(slot->name));
 		cpumask_copy(&slot->allowed, &allowed);
 		slot->seen = true;
 	}

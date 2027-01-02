@@ -216,6 +216,7 @@ struct dpu_encoder_virt {
 
 	/* DSC configuration */
 	struct drm_dsc_config *dsc;
+	bool dsc_configured;
 
 	/* Staged in-place DFPS state committed atomically at kickoff */
 	bool pipa_refresh_pending;
@@ -1439,6 +1440,7 @@ void dpu_encoder_virt_runtime_resume(struct drm_encoder *drm_enc)
 		dpu_enc->cur_master->ops.restore(dpu_enc->cur_master);
 
 	_dpu_encoder_virt_enable_helper(drm_enc);
+	dpu_enc->dsc_configured = false;
 
 out:
 	mutex_unlock(&dpu_enc->enc_lock);
@@ -1453,6 +1455,7 @@ static void dpu_encoder_virt_atomic_enable(struct drm_encoder *drm_enc,
 
 	dpu_enc = to_dpu_encoder_virt(drm_enc);
 	dpu_enc->dsc = dpu_encoder_get_dsc_config(drm_enc);
+	dpu_enc->dsc_configured = false;
 
 	atomic_set(&dpu_enc->frame_done_timeout_cnt, 0);
 
@@ -2258,10 +2261,16 @@ void dpu_encoder_prepare_for_kickoff(struct drm_encoder *drm_enc)
 		for (i = 0; i < dpu_enc->num_phys_encs; i++) {
 			dpu_encoder_helper_hw_reset(dpu_enc->phys_encs[i]);
 		}
+		dpu_enc->dsc_configured = false;
 	}
 
-	if (dpu_enc->dsc)
+	if (dpu_enc->dsc &&
+	    (!dpu_enc->dsc_configured ||
+	     !dpu_enc->cur_master ||
+	     dpu_enc->cur_master->intf_mode != INTF_MODE_VIDEO)) {
 		dpu_encoder_prep_dsc(dpu_enc, dpu_enc->dsc);
+		dpu_enc->dsc_configured = true;
+	}
 }
 
 /**
@@ -2486,6 +2495,7 @@ void dpu_encoder_helper_phys_cleanup(struct dpu_encoder_phys *phys_enc)
 	if (dpu_enc->dsc) {
 		dpu_encoder_unprep_dsc(dpu_enc);
 		dpu_enc->dsc = NULL;
+		dpu_enc->dsc_configured = false;
 	}
 
 	intf_cfg.stream_sel = 0; /* Don't care value for video mode */

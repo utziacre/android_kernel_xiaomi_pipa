@@ -1272,6 +1272,51 @@ nvt_set_pen_enable_out:
 	return ret;
 }
 
+static int nvt_set_charger_locked(bool charging)
+{
+	uint8_t buf[2];
+	int ret;
+
+	ret = nvt_set_page(ts->mmap->EVENT_BUF_ADDR | EVENT_MAP_HOST_CMD);
+	if (ret < 0)
+		return ret;
+
+	buf[0] = EVENT_MAP_HOST_CMD;
+	buf[1] = charging ? 0x53 : 0x51;
+	ret = CTP_SPI_WRITE(ts->client, buf, 2);
+	if (!ret)
+		ts->charger_mode = charging;
+
+	return ret;
+}
+
+static void nvt_charger_work(struct work_struct *work)
+{
+	bool charging;
+
+	if (!ts || !bTouchIsAwake)
+		return;
+
+	charging = power_supply_is_system_supplied() > 0;
+
+	mutex_lock(&ts->lock);
+	if (bTouchIsAwake && ts->charger_mode != charging)
+		nvt_set_charger_locked(charging);
+	mutex_unlock(&ts->lock);
+}
+
+static int nvt_power_supply_notifier_cb(struct notifier_block *nb,
+					unsigned long event, void *data)
+{
+	struct nvt_ts_data *ts_data =
+		container_of(nb, struct nvt_ts_data, power_supply_notifier);
+
+	if (event == PSY_EVENT_PROP_CHANGED && ts_data->event_wq && bTouchIsAwake)
+		queue_work(ts_data->event_wq, &ts_data->charger_work);
+
+	return NOTIFY_OK;
+}
+
 static void release_touch_event(void) {
 	int i = 0;
 
@@ -1593,6 +1638,10 @@ static void nvt_esd_check_func(struct work_struct *work)
 		} else {
 			nvt_update_firmware(ts->fw_name);
 		}
+		if (power_supply_is_system_supplied() > 0)
+			nvt_set_charger_locked(true);
+		else
+			ts->charger_mode = false;
 		mutex_unlock(&ts->lock);
 		/* update interrupt timer */
 		irq_timer = jiffies;
@@ -1820,6 +1869,10 @@ static irqreturn_t nvt_ts_work_func(int irq, void *data)
 		} else {
 			nvt_update_firmware(ts->fw_name);
 		}
+		if (power_supply_is_system_supplied() > 0)
+			nvt_set_charger_locked(true);
+		else
+			ts->charger_mode = false;
 #ifdef CONFIG_TOUCHSCREEN_XIAOMI_TOUCHFEATURE
 		nvt_all_para_recovery();
 #endif
@@ -3216,7 +3269,10 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 	}
 	INIT_DELAYED_WORK(&ts->nvt_fwu_work, Boot_Update_Firmware);
 	// please make sure boot update start after display reset(RESX) sequence, usually ts driver probs after reset is done
-	queue_delayed_work(nvt_fwu_wq, &ts->nvt_fwu_work, msecs_to_jiffies(100));
+#if defined(CONFIG_DRM_PANEL)
+	if (!drm_is_panel_follower(&client->dev))
+#endif
+		queue_delayed_work(nvt_fwu_wq, &ts->nvt_fwu_work, msecs_to_jiffies(100));
 #endif
 
 	NVT_LOG("NVT_TOUCH_ESD_PROTECT is %d\n", NVT_TOUCH_ESD_PROTECT);
@@ -3266,6 +3322,10 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 	}
 
 	INIT_WORK(&ts->resume_work, nvt_resume_work);
+	INIT_WORK(&ts->charger_work, nvt_charger_work);
+	ts->power_supply_notifier.notifier_call = nvt_power_supply_notifier_cb;
+	if (!power_supply_reg_notifier(&ts->power_supply_notifier))
+		ts->power_supply_registered = true;
 
 #ifdef CONFIG_TOUCHSCREEN_XIAOMI_TOUCHFEATURE
 	ts->set_touchfeature_wq = create_singlethread_workqueue("nvt-set-touchfeature-queue");
@@ -3348,10 +3408,16 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 	}
 #endif
 
+#if defined(CONFIG_DRM_PANEL)
+	if (!ts->panel_follower_registered) {
+		bTouchIsAwake = 1;
+		nvt_irq_enable(true);
+	}
+#else
 	bTouchIsAwake = 1;
-	NVT_LOG("end\n");
-
 	nvt_irq_enable(true);
+#endif
+	NVT_LOG("end\n");
 
 	return 0;
 
@@ -3511,6 +3577,10 @@ static void nvt_ts_remove(struct spi_device *client)
 	if (pen_charge_state_notifier_unregister_client(&ts->pen_charge_state_notifier))
 		NVT_ERR("Error occurred while unregistering pen status switch state notifier.\n");
 #endif
+	if (ts->power_supply_registered) {
+		power_supply_unreg_notifier(&ts->power_supply_notifier);
+		ts->power_supply_registered = false;
+	}
 	mutex_destroy(&ts->pen_switch_lock);
 	destroy_workqueue(ts->event_wq);
 	ts->event_wq = NULL;
@@ -3615,6 +3685,10 @@ static void nvt_ts_shutdown(struct spi_device *client)
 	if (pen_charge_state_notifier_unregister_client(&ts->pen_charge_state_notifier))
 		NVT_ERR("Error occurred while unregistering pen status switch state notifier.\n");
 #endif
+	if (ts->power_supply_registered) {
+		power_supply_unreg_notifier(&ts->power_supply_notifier);
+		ts->power_supply_registered = false;
+	}
 	mutex_destroy(&ts->pen_switch_lock);
 	destroy_workqueue(ts->event_wq);
 	ts->event_wq = NULL;
@@ -3783,6 +3857,8 @@ static int32_t nvt_ts_resume(struct device *dev)
 		return 0;
 	}
 
+	if (ts->fw_name == NULL)
+		nvt_match_fw();
 	if (ts->fw_name == NULL) {
 		NVT_ERR("fw has not been loaded and cannot be resume!\n");
 		return 0;
@@ -3831,6 +3907,12 @@ static int32_t nvt_ts_resume(struct device *dev)
 			NVT_ERR("download firmware failed, ignore check fw state\n");
 		} else {
 			nvt_check_fw_reset_state(RESET_STATE_REK);
+			if (!ts->fw_ver)
+				nvt_get_fw_info();
+			if (power_supply_is_system_supplied() > 0)
+				nvt_set_charger_locked(true);
+			else
+				ts->charger_mode = false;
 		}
 	}
 

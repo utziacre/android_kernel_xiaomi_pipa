@@ -252,6 +252,10 @@ struct nvt_ts_data {
 	struct pinctrl_state *pinctrl_state_suspend;
 	struct workqueue_struct *event_wq;
 	struct work_struct resume_work;
+	struct work_struct charger_work;
+	struct notifier_block power_supply_notifier;
+	bool power_supply_registered;
+	bool charger_mode;
 };
 
 #if NVT_TOUCH_PROC
